@@ -1,0 +1,13 @@
+{
+  "background_color": "#ffffff",
+  "description": "My Ai Project This very importent",
+  "dir": "ltr",
+  "display": "standalone",
+  "name": "Ophis-Ai",
+  "orientation": "any",
+  "scope": "/",
+  "short_name": "Ophis-Ai",
+  "start_url": "/",
+  "theme_color": "#ffffff",
+  "id": "ophis-ai-app"
+}
