@@ -1,7 +1,17 @@
 {
-  "appId": "com.kiarash.aiapp",
+  "appId": "com.ophis.ai",
   "appName": "Ophis",
   "webDir": "www",
-  "bundledWebRuntime": false
+  "bundledWebRuntime": false,
+  "android": {
+    "allowMixedContent": true,
+    "captureInput": true,
+    "webContentsDebuggingEnabled": false
+  },
+  "server": {
+    "cleartext": true,
+    "androidScheme": "https"
+  }
 }
+
 
