@@ -5,7 +5,9 @@ from typing import Literal
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from pathlib import Path
+
+from fastapi.responses import FileResponse, StreamingResponse
 from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
 
@@ -108,3 +110,15 @@ async def chat(request: ChatRequest):
             "X-Accel-Buffering": "no",
         },
     )
+
+
+# Serve the Ophis web page from this same server (same address = no CORS problem).
+# Only index.html is served, so main.py and other files stay private.
+_SITE = Path(__file__).resolve().parent / "index.html"
+
+
+@app.get("/", include_in_schema=False)
+async def site():
+    if not _SITE.is_file():
+        raise HTTPException(status_code=404, detail="Not found")
+    return FileResponse(_SITE, media_type="text/html")
