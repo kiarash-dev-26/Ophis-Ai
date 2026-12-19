@@ -1,5 +1,7 @@
+import asyncio
 import json
 import os
+import sys
 import time
 from collections import defaultdict, deque
 from typing import Literal
@@ -63,8 +65,8 @@ _global_hits = deque()  # times of all accepted messages (last 24h)
 _last_cleanup = 0.0
 
 
-def check_limits(ip, now):
-    """Return None if the message is allowed (and count it),
+def peek_limits(ip, now):
+    """Return None if this visitor may send an AI message now (nothing is counted),
     otherwise (scope, reset_at) where reset_at is a unix time."""
     global _last_cleanup
     day_ago = now - 86400
@@ -76,7 +78,9 @@ def check_limits(ip, now):
         _global_hits.popleft()
     if len(_global_hits) >= RATE_GLOBAL_PER_DAY:
         return ("global", _global_hits[0] + 86400)
-    q = _hits[ip]
+    q = _hits.get(ip)
+    if q is None:
+        return None
     while q and q[0] <= day_ago:
         q.popleft()
     if len(q) >= RATE_PER_DAY:
@@ -84,9 +88,85 @@ def check_limits(ip, now):
     recent = [t for t in q if t > now - 60]
     if len(recent) >= RATE_PER_MINUTE:
         return ("minute", recent[0] + 60)
-    q.append(now)
-    _global_hits.append(now)
     return None
+
+
+def record_hit(ip, now):
+    _hits[ip].append(now)
+    _global_hits.append(now)
+
+
+def check_limits(ip, now):
+    """peek + count in one step (used by /api/chat)."""
+    blocked = peek_limits(ip, now)
+    if blocked:
+        return blocked
+    record_hit(ip, now)
+    return None
+
+
+# ---- Engine settings (/api/talk) ----
+RATE_TALK_PER_MINUTE = int(os.getenv("RATE_TALK_PER_MINUTE", "60"))  # any message, per visitor
+TALK_CONCURRENCY = int(os.getenv("TALK_CONCURRENCY", "4"))  # engine processes at once
+TALK_TIMEOUT = int(os.getenv("TALK_TIMEOUT", "90"))  # seconds
+RUNNER = Path(__file__).resolve().parent / "ophis_runner.py"
+_talk_sem = asyncio.Semaphore(TALK_CONCURRENCY)
+_talk_hits = defaultdict(deque)
+_check_cache = {"t": 0.0, "v": None}
+
+
+def limit_response(scope, reset_at, now):
+    retry = max(1, int(reset_at - now) + 1)
+    return JSONResponse(
+        status_code=429,
+        headers={"Retry-After": str(retry)},
+        content={"error": "rate_limited", "scope": scope, "retry_after": retry, "reset_at": int(reset_at)},
+    )
+
+
+def talk_burst_blocked(ip, now):
+    q = _talk_hits[ip]
+    while q and q[0] <= now - 60:
+        q.popleft()
+    if len(q) >= RATE_TALK_PER_MINUTE:
+        return q[0] + 60
+    q.append(now)
+    if len(_talk_hits) > 5000:
+        for k in [k for k, d in _talk_hits.items() if not d or d[-1] <= now - 60]:
+            del _talk_hits[k]
+    return None
+
+
+async def run_engine(payload):
+    """Run one Ophis turn in a separate, isolated process."""
+    async with _talk_sem:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            str(RUNNER),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            out, _err = await asyncio.wait_for(
+                proc.communicate(json.dumps(payload).encode("utf-8")), timeout=TALK_TIMEOUT
+            )
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            raise HTTPException(status_code=504, detail="The engine took too long.")
+    if proc.returncode != 0:
+        raise HTTPException(status_code=500, detail="Engine error.")
+    try:
+        return json.loads(out.decode("utf-8"))
+    except ValueError:
+        raise HTTPException(status_code=500, detail="Engine returned an invalid answer.")
+
+
+class TalkRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=8000)
+    state: str = Field(default="", max_length=3_000_000)
+    extra: dict | None = None
 
 
 @app.get("/health")
@@ -168,6 +248,56 @@ async def chat(request: ChatRequest, http_request: Request):
             "X-Accel-Buffering": "no",
         },
     )
+
+
+@app.post("/api/talk")
+async def talk(req: TalkRequest, http_request: Request):
+    """Run the Ophis engine on the server. The user's memory comes with the request
+    and goes back with the answer; nothing is stored here."""
+    ip = http_request.client.host if http_request.client else "unknown"
+    now = time.time()
+    burst = talk_burst_blocked(ip, now)
+    if burst:
+        return limit_response("minute", burst, now)
+    if req.extra is not None and len(json.dumps(req.extra)) > 8_000_000:
+        raise HTTPException(status_code=413, detail="Attachment is too large.")
+    ai_ok = peek_limits(ip, now) is None
+    result = await run_engine(
+        {"text": req.text, "state": req.state, "extra": req.extra, "ai_allowed": ai_ok}
+    )
+    if result.get("ai_attempted"):
+        t = time.time()
+        if ai_ok:
+            record_hit(ip, t)
+        else:
+            scope, reset_at = peek_limits(ip, t) or ("minute", t + 60)
+            return limit_response(scope, reset_at, t)
+    return {
+        "reply": result.get("reply", ""),
+        "state": result.get("state", ""),
+        "used": bool(result.get("used")),
+    }
+
+
+@app.get("/api/engine-check")
+async def engine_check():
+    """Open this address in a browser to see that the engine works on the server."""
+    now = time.time()
+    if _check_cache["v"] is not None and now - _check_cache["t"] < 60:
+        return _check_cache["v"]
+    t0 = time.time()
+    try:
+        res = await run_engine({"text": "help", "state": "", "extra": None, "ai_allowed": False})
+        v = {
+            "ok": True,
+            "total_seconds": round(time.time() - t0, 2),
+            "engine_seconds": res.get("seconds"),
+            "reply_preview": str(res.get("reply", ""))[:80],
+        }
+    except HTTPException as e:
+        v = {"ok": False, "error": e.detail}
+    _check_cache["t"], _check_cache["v"] = now, v
+    return v
 
 
 # Serve the Ophis web page from this same server (same address = no CORS problem).
