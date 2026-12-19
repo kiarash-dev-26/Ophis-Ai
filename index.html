@@ -497,6 +497,7 @@ if js is not None:
             self.close()
 
     BACKEND_CHAT = str(js.location.origin) + "/api/chat"
+    _LIMIT = {"v": None}
 
     def _backend_to_openai(raw):
         # SSE ("data: {...}" lines) or plain JSON -> OpenAI-style JSON body
@@ -550,6 +551,8 @@ if js is not None:
                 body = json.dumps(payload).encode("utf-8")
                 js.OPHIS_USED = True
         to_backend = url.startswith("https://api.gapgpt.ir/") and url.endswith("/chat/completions")
+        if to_backend and _LIMIT["v"]:
+            raise urllib.error.URLError("rate limited")
         if to_backend:
             pl = json.loads(body.decode("utf-8") if isinstance(body, (bytes, bytearray)) else body)
             pl.pop("model", None)
@@ -581,6 +584,12 @@ if js is not None:
             raw = str(x.responseText).encode("utf-8")
         if to_backend and status < 400:
             raw = _backend_to_openai(raw.decode("utf-8")).encode("utf-8")
+        if to_backend and status == 429:
+            import time as _t
+            try:
+                _LIMIT["v"] = json.loads(raw.decode("utf-8"))
+            except Exception:
+                _LIMIT["v"] = {"scope": "minute", "reset_at": int(_t.time()) + 60}
         if status >= 400:
             raise urllib.error.HTTPError(url, status, str(x.statusText), {}, io.BytesIO(raw))
         return _Resp(raw, status)
@@ -642,10 +651,13 @@ def set_key(key):
 
 
 def talk(text):
+    _LIMIT["v"] = None
     try:
         reply = str(bot.handle(text))
     except Exception as e:
         reply = "Error: " + type(e).__name__ + ": " + str(e)
+    if _LIMIT["v"]:
+        return json.dumps({"limit": _LIMIT["v"], "reply": "", "state": ""}, ensure_ascii=False)
     return json.dumps({"reply": reply, "state": _dump()}, ensure_ascii=False)
 `;
 </script>
@@ -890,6 +902,26 @@ async function send(){
   $('in').value='';fit();
   await respond(c,um,file);
 }
+function showLimit(until,scope){
+  const d=new Date(until*1000),now=new Date();
+  const tm=d.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});
+  const when=d.toDateString()===now.toDateString()?tm:d.toLocaleDateString([],{month:'short',day:'numeric'})+' '+tm;
+  let b=$('limitbar');
+  if(!b){b=document.createElement('div');b.id='limitbar';b.setAttribute('role','status');
+    b.style.cssText='position:fixed;left:50%;bottom:96px;transform:translateX(-50%);max-width:min(92vw,460px);z-index:50;padding:12px 16px;border-radius:14px;font-size:14px;line-height:1.5;text-align:center;background:#2b2733;color:#fff;box-shadow:0 6px 24px rgba(0,0,0,.25)';
+    b.onclick=()=>b.remove();document.body.append(b)}
+  b.textContent=(scope==='global'?'Ophis is very busy right now. ':'You\u2019ve reached the message limit. ')+'You can send messages again at '+when+'.';
+  clearTimeout(b._t);b._t=setTimeout(()=>b.remove(),12000);
+}
+function limitHit(c,um,file,lim,before,old){
+  try{BOT.restore(before)}catch(e){}
+  if(old===undefined){
+    const i=c.msgs.lastIndexOf(um);if(i>=0)c.msgs.splice(i,1);
+    $('in').value=um.content;fit();
+    if(file){ATT=file;showAtt()}
+  }
+  busy=false;save();draw();showLimit(lim.reset_at,lim.scope);
+}
 async function respond(c,um,file,old){
   draw();busy=true;
   const w=$('wrap'),p=document.createElement('div');p.className='m assistant';p.innerHTML='<span class="spin">'+RING+'</span>';w.append(p);$('msgs').scrollTop=$('msgs').scrollHeight;
@@ -900,6 +932,7 @@ async function respond(c,um,file,old){
     const before=BOT.dump();
     window.OPHIS_EXTRA=file?JSON.stringify(file):'';window.OPHIS_USED=false;
     let j;try{j=JSON.parse(BOT.talk(um.content))}finally{window.OPHIS_EXTRA=''}
+    if(j.limit){limitHit(c,um,file,j.limit,before,old);return}
     if(file&&!window.OPHIS_USED)j.reply+='\n\n(Note: the attachment was not sent to the AI model for this reply.)';
     try{localStorage.setItem('ophis_py_state',j.state)}catch(e){}
     LAST={um,before,after:BOT.dump()};

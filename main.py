@@ -1,13 +1,15 @@
 import json
 import os
+import time
+from collections import defaultdict, deque
 from typing import Literal
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pathlib import Path
 
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
 
@@ -48,17 +50,73 @@ class ChatRequest(BaseModel):
     max_tokens: int = Field(default=2048, ge=1, le=8192)
 
 
+# ---------------------------------------------------------------------------
+# Message limits (per visitor IP). Values can be changed with environment
+# variables on the server; the defaults below are used when they are not set.
+# ---------------------------------------------------------------------------
+RATE_PER_MINUTE = int(os.getenv("RATE_PER_MINUTE", "20"))
+RATE_PER_DAY = int(os.getenv("RATE_PER_DAY", "100"))
+RATE_GLOBAL_PER_DAY = int(os.getenv("RATE_GLOBAL_PER_DAY", "3000"))
+
+_hits = defaultdict(deque)  # ip -> times of accepted messages (last 24h)
+_global_hits = deque()  # times of all accepted messages (last 24h)
+_last_cleanup = 0.0
+
+
+def check_limits(ip, now):
+    """Return None if the message is allowed (and count it),
+    otherwise (scope, reset_at) where reset_at is a unix time."""
+    global _last_cleanup
+    day_ago = now - 86400
+    if now - _last_cleanup > 600:
+        _last_cleanup = now
+        for k in [k for k, d in _hits.items() if not d or d[-1] <= day_ago]:
+            del _hits[k]
+    while _global_hits and _global_hits[0] <= day_ago:
+        _global_hits.popleft()
+    if len(_global_hits) >= RATE_GLOBAL_PER_DAY:
+        return ("global", _global_hits[0] + 86400)
+    q = _hits[ip]
+    while q and q[0] <= day_ago:
+        q.popleft()
+    if len(q) >= RATE_PER_DAY:
+        return ("day", q[0] + 86400)
+    recent = [t for t in q if t > now - 60]
+    if len(recent) >= RATE_PER_MINUTE:
+        return ("minute", recent[0] + 60)
+    q.append(now)
+    _global_hits.append(now)
+    return None
+
+
 @app.get("/health")
 async def health():
     return {"status": "ok", "service": "ophis-backend"}
 
 
 @app.post("/api/chat")
-async def chat(request: ChatRequest):
+async def chat(request: ChatRequest, http_request: Request):
     if not API_KEY:
         raise HTTPException(
             status_code=503,
             detail="Backend is not configured. Set GAPGPT_API_KEY in backend/.env.",
+        )
+
+    ip = http_request.client.host if http_request.client else "unknown"
+    now = time.time()
+    blocked = check_limits(ip, now)
+    if blocked:
+        scope, reset_at = blocked
+        retry = max(1, int(reset_at - now) + 1)
+        return JSONResponse(
+            status_code=429,
+            headers={"Retry-After": str(retry)},
+            content={
+                "error": "rate_limited",
+                "scope": scope,
+                "retry_after": retry,
+                "reset_at": int(reset_at),
+            },
         )
 
     client = AsyncOpenAI(
