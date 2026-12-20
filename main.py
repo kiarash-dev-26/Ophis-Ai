@@ -117,7 +117,7 @@ def check_limits(ip, now):
 
 # ---- Engine settings (/api/talk) ----
 RATE_TALK_PER_MINUTE = int(os.getenv("RATE_TALK_PER_MINUTE", "60"))  # any message, per visitor
-TALK_CONCURRENCY = int(os.getenv("TALK_CONCURRENCY", "4"))  # engine processes at once
+TALK_CONCURRENCY = int(os.getenv("TALK_CONCURRENCY", "1"))  # engine processes at once
 TALK_TIMEOUT = int(os.getenv("TALK_TIMEOUT", "90"))  # seconds
 RUNNER = Path(__file__).resolve().parent / "ophis_runner.py"
 _talk_sem = asyncio.Semaphore(TALK_CONCURRENCY)
@@ -147,7 +147,7 @@ def talk_burst_blocked(ip, now):
     return None
 
 
-WARM_WORKERS = int(os.getenv("WARM_WORKERS", "2"))  # 0 = always use the slower one-process-per-message mode
+WARM_WORKERS = int(os.getenv("WARM_WORKERS", "1"))  # 0 = always use the slower one-process-per-message mode
 _ENV = {**os.environ, "PYTHONPYCACHEPREFIX": os.getenv("PYTHONPYCACHEPREFIX", "/tmp/ophis_pycache")}
 _pool = asyncio.Queue()
 _workers = []
@@ -389,6 +389,16 @@ async def engine_check():
 # Serve the Ophis web page from this same server (same address = no CORS problem).
 # Only index.html is served, so main.py and other files stay private.
 _SITE = Path(__file__).resolve().parent / "index.html"
+
+
+_LITE = Path(__file__).resolve().parent / "index_lite.html"
+
+
+@app.get("/lite", include_in_schema=False)
+async def lite():
+    if not _LITE.is_file():
+        raise HTTPException(status_code=404, detail="Not found")
+    return FileResponse(_LITE, media_type="text/html")
 
 
 @app.get("/", include_in_schema=False)
