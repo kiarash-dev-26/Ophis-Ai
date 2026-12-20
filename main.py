@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import re
+import secrets
 import sys
 import time
 from contextlib import asynccontextmanager
@@ -491,11 +492,11 @@ async def tts(req: TtsRequest, http_request: Request):
     voice = req.voice if re.fullmatch(r"[A-Za-z0-9_-]{1,30}", req.voice or "") else TTS_VOICE
     r = await upstream_post(
         "/audio/speech", 60,
-        json={"model": TTS_MODEL, "input": req.text, "voice": voice, "response_format": "mp3"},
+        json={"model": TTS_MODEL, "input": req.text, "voice": voice, "response_format": "wav"},
     )
     if r.status_code != 200 or not r.content or "json" in r.headers.get("content-type", ""):
         return upstream_error(r)
-    return Response(content=r.content, media_type="audio/mpeg")
+    return Response(content=r.content, media_type="audio/wav")
 
 
 @app.post("/api/stt")
@@ -552,24 +553,68 @@ class ImageRequest(BaseModel):
     quality: str = Field(default="auto", max_length=10)
 
 
+IMAGE_MAX_PENDING = int(os.getenv("IMAGE_MAX_PENDING", "2"))  # images being made at once (RAM is small)
+_jobs = {}  # id -> {"ip", "t", "status", "body", "err", "task"}
+
+
+def _gc_jobs(now):
+    for k in [k for k, v in _jobs.items() if now - v["t"] > (500 if v["status"] == "pending" else 600)]:
+        t = _jobs[k].get("task")
+        if t and not t.done():
+            t.cancel()
+        del _jobs[k]
+
+
+async def _image_job(job_id, payload):
+    job = _jobs.get(job_id)
+    if job is None:
+        return
+    try:
+        r = await upstream_post("/images/generations", 420, json=payload)
+        if r.status_code == 200:
+            job["body"], job["status"] = r.content, "done"
+        else:
+            job["err"], job["status"] = "Upstream " + str(r.status_code) + ": " + (r.text or "")[:200].replace(API_KEY, "***"), "error"
+    except Exception as exc:
+        job["err"], job["status"] = "Image service did not answer (" + type(exc).__name__ + ").", "error"
+
+
 @app.post("/api/image")
 async def image(req: ImageRequest, http_request: Request):
+    """Starts making an image and answers at once with a job id (poll /api/image/<id>)."""
     if not re.fullmatch(r"auto|\d{3,4}x\d{3,4}", req.size) or req.quality not in ("auto", "low", "medium", "high"):
         raise HTTPException(status_code=400, detail="Unsupported size or quality.")
     if req.size != "auto":
         w, h = (int(v) for v in req.size.split("x"))
         if w * h > 2048 * 2048:
             raise HTTPException(status_code=400, detail="Image is too large.")
+    ip = http_request.client.host if http_request.client else "unknown"
+    now = time.time()
+    _gc_jobs(now)
+    pending = [v for v in _jobs.values() if v["status"] == "pending"]
+    if any(v["ip"] == ip for v in pending) or len(pending) >= IMAGE_MAX_PENDING:
+        return JSONResponse(status_code=409, content={"error": {"message": "An image is already being made. Please wait a moment."}})
     blocked = media_gate("image", http_request)
     if blocked:
         return blocked
-    r = await upstream_post(
-        "/images/generations", 280,
-        json={"model": IMAGE_MODEL, "prompt": req.prompt, "n": 1, "size": req.size, "quality": req.quality, "output_format": "png"},
-    )
-    if r.status_code != 200:
-        return upstream_error(r)
-    return Response(content=r.content, media_type="application/json")
+    job_id = secrets.token_urlsafe(12)
+    _jobs[job_id] = {"ip": ip, "t": now, "status": "pending", "body": None, "err": None, "task": None}
+    payload = {"model": IMAGE_MODEL, "prompt": req.prompt, "n": 1, "size": req.size, "quality": req.quality, "output_format": "png"}
+    _jobs[job_id]["task"] = asyncio.create_task(_image_job(job_id, payload))
+    return {"id": job_id}
+
+
+@app.get("/api/image/{job_id}")
+async def image_result(job_id: str):
+    job = _jobs.get(job_id)
+    if job is None:
+        return JSONResponse(status_code=404, content={"error": {"message": "Image job not found or expired."}})
+    if job["status"] == "pending":
+        return JSONResponse(status_code=202, content={"status": "pending"})
+    del _jobs[job_id]
+    if job["status"] == "error":
+        return JSONResponse(status_code=502, content={"error": {"message": job["err"]}})
+    return Response(content=job["body"], media_type="application/json")
 
 
 _LITE = Path(__file__).resolve().parent / "index_lite.html"

@@ -1437,15 +1437,26 @@ Rules:
 - Keep cultural details accurate (for example Iranian clothing or architecture when asked).
 Reply with the prompt only.`;
 async function apiPost(path,body,ms){
+  const isImg=path==='/images/generations';
   const ctl=new AbortController(),t=setTimeout(()=>ctl.abort(),ms);
-  try{
-    const isImg=path==='/images/generations';
-    const payload=isImg?{prompt:body.prompt,size:body.size,quality:body.quality}:{text:body.messages[body.messages.length-1].content};
-    const r=await fetch(isImg?'/api/image':'/api/image-prompt',{method:'POST',signal:ctl.signal,headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+  const call=async(url,opt)=>{
+    const r=await fetch(url,Object.assign({signal:ctl.signal},opt));
+    if(r.status===202)return {pending:true};
     const j=await r.json().catch(()=>({}));
     if(r.status===429)throw new Error('Limit reached for now. Please try again later.');
-    if(!r.ok)throw new Error('HTTP '+r.status+': '+((j.error&&j.error.message)||(typeof j.detail==='string'&&j.detail)||r.statusText));
+    if(!r.ok)throw new Error('HTTP '+r.status+': '+((j.error&&j.error.message)||(typeof j.detail==='string'&&j.detail)||r.statusText||'the server did not answer'));
     return j;
+  };
+  try{
+    if(!isImg){
+      return await call('/api/image-prompt',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:body.messages[body.messages.length-1].content})});
+    }
+    const st=await call('/api/image',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({prompt:body.prompt,size:body.size,quality:body.quality})});
+    for(;;){
+      await new Promise(r=>setTimeout(r,3000));
+      const j=await call('/api/image/'+encodeURIComponent(st.id),{});
+      if(!j.pending)return j;
+    }
   }catch(e){
     if(e.name==='AbortError')throw new Error('The request timed out.');
     throw e;
