@@ -401,8 +401,18 @@ async def lite():
     return FileResponse(_LITE, media_type="text/html")
 
 
-@app.get("/", include_in_schema=False)
-async def site():
+@app.get("/old", include_in_schema=False)
+async def old_site():
+    """The previous page (engine inside the browser), kept as a fallback."""
     if not _SITE.is_file():
         raise HTTPException(status_code=404, detail="Not found")
     return FileResponse(_SITE, media_type="text/html")
+
+
+@app.get("/", include_in_schema=False)
+async def site():
+    """Main page: the light version (engine on the server). Falls back to the old page."""
+    page = _LITE if _LITE.is_file() else _SITE
+    if not page.is_file():
+        raise HTTPException(status_code=404, detail="Not found")
+    return FileResponse(page, media_type="text/html")
