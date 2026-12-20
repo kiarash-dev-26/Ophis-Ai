@@ -164,7 +164,44 @@ def run_turn(req):
     return res
 
 
+def serve():
+    """Warm mode: import the engine ONCE, then fork a fresh child for every request.
+    The child gets its own copy of memory, so users stay isolated, but nobody pays
+    the slow engine start-up again."""
+    import ophis_ai_level100  # noqa: F401  (preload)
+    out = sys.stdout
+    out.write(json.dumps({"ready": True}) + "\n")
+    out.flush()
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        out.flush()
+        r_fd, w_fd = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            os.close(r_fd)
+            try:
+                result = run_turn(json.loads(line))
+            except BaseException as exc:
+                result = {"reply": "Error: " + type(exc).__name__, "state": "", "ai_attempted": False, "used": False, "seconds": 0}
+            with os.fdopen(w_fd, "wb") as w:
+                w.write(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+            os._exit(0)
+        os.close(w_fd)
+        with os.fdopen(r_fd, "rb") as rd:
+            data = rd.read()
+        os.waitpid(pid, 0)
+        text = data.decode("utf-8") if data else json.dumps(
+            {"reply": "Error: engine crashed", "state": "", "ai_attempted": False, "used": False, "seconds": 0})
+        out.write(text + "\n")
+        out.flush()
+
+
 if __name__ == "__main__":
+    if "--serve" in sys.argv:
+        serve()
+        sys.exit(0)
     try:
         request = json.loads(sys.stdin.read() or "{}")
         result = run_turn(request)

@@ -3,6 +3,7 @@ import json
 import os
 import sys
 import time
+from contextlib import asynccontextmanager
 from collections import defaultdict, deque
 from typing import Literal
 
@@ -30,7 +31,16 @@ CORS_ORIGINS = [
     if origin.strip()
 ]
 
-app = FastAPI(title="Ophis Backend", version="0.1.0")
+@asynccontextmanager
+async def lifespan(_app):
+    # Warm the engine in the background so the server itself starts immediately.
+    task = asyncio.create_task(start_pool())
+    yield
+    task.cancel()
+    await stop_pool()
+
+
+app = FastAPI(title="Ophis Backend", version="0.1.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -137,15 +147,70 @@ def talk_burst_blocked(ip, now):
     return None
 
 
-async def run_engine(payload):
-    """Run one Ophis turn in a separate, isolated process."""
+WARM_WORKERS = int(os.getenv("WARM_WORKERS", "2"))  # 0 = always use the slower one-process-per-message mode
+_ENV = {**os.environ, "PYTHONPYCACHEPREFIX": os.getenv("PYTHONPYCACHEPREFIX", "/tmp/ophis_pycache")}
+_pool = asyncio.Queue()
+_workers = []
+
+
+class WarmWorker:
+    def __init__(self):
+        self.proc = None
+
+    async def start(self):
+        self.proc = await asyncio.create_subprocess_exec(
+            sys.executable, str(RUNNER), "--serve",
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL, env=_ENV, limit=16 * 1024 * 1024,
+        )
+        line = await asyncio.wait_for(self.proc.stdout.readline(), timeout=180)
+        if b"ready" not in line:
+            raise RuntimeError("worker did not start")
+
+    async def ask(self, payload):
+        self.proc.stdin.write(json.dumps(payload).encode("utf-8") + b"\n")
+        await self.proc.stdin.drain()
+        line = await asyncio.wait_for(self.proc.stdout.readline(), timeout=TALK_TIMEOUT)
+        if not line:
+            raise RuntimeError("worker died")
+        return json.loads(line.decode("utf-8"))
+
+    def kill(self):
+        try:
+            self.proc.kill()
+        except Exception:
+            pass
+
+
+async def _add_worker():
+    w = WarmWorker()
+    try:
+        await w.start()
+    except Exception:
+        w.kill()
+        return False
+    _workers.append(w)
+    _pool.put_nowait(w)
+    return True
+
+
+async def start_pool():
+    if WARM_WORKERS > 0 and RUNNER.is_file():
+        await asyncio.gather(*[_add_worker() for _ in range(WARM_WORKERS)], return_exceptions=True)
+
+
+async def stop_pool():
+    for w in _workers:
+        w.kill()
+
+
+async def run_engine_cold(payload):
+    """Slower fallback: a brand-new process for this one message."""
     async with _talk_sem:
         proc = await asyncio.create_subprocess_exec(
-            sys.executable,
-            str(RUNNER),
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            sys.executable, str(RUNNER),
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE, env=_ENV, limit=16 * 1024 * 1024,
         )
         try:
             out, _err = await asyncio.wait_for(
@@ -161,6 +226,25 @@ async def run_engine(payload):
         return json.loads(out.decode("utf-8"))
     except ValueError:
         raise HTTPException(status_code=500, detail="Engine returned an invalid answer.")
+
+
+async def run_engine(payload):
+    """Run one Ophis turn: on a warm worker if one is ready, otherwise cold."""
+    if not _workers:
+        return await run_engine_cold(payload)
+    w = await _pool.get()
+    try:
+        result = await w.ask(payload)
+    except Exception as exc:
+        w.kill()
+        if w in _workers:
+            _workers.remove(w)
+        asyncio.create_task(_add_worker())  # replace the broken worker
+        if isinstance(exc, asyncio.TimeoutError):
+            raise HTTPException(status_code=504, detail="The engine took too long.")
+        return await run_engine_cold(payload)
+    _pool.put_nowait(w)
+    return result
 
 
 class TalkRequest(BaseModel):
@@ -292,6 +376,8 @@ async def engine_check():
             "ok": True,
             "total_seconds": round(time.time() - t0, 2),
             "engine_seconds": res.get("seconds"),
+            "mode": "warm" if _workers else "cold",
+            "workers": len(_workers),
             "reply_preview": str(res.get("reply", ""))[:80],
         }
     except HTTPException as e:
