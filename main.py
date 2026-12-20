@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import re
 import sys
 import time
 from contextlib import asynccontextmanager
@@ -12,7 +13,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pathlib import Path
 
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
 
@@ -389,6 +390,186 @@ async def engine_check():
 # Serve the Ophis web page from this same server (same address = no CORS problem).
 # Only index.html is served, so main.py and other files stay private.
 _SITE = Path(__file__).resolve().parent / "index.html"
+
+
+# ---------------------------------------------------------------------------
+# Voice, microphone and image generation. The key stays here on the server; the
+# page only talks to these routes. Every route has its own (small) limits.
+# ---------------------------------------------------------------------------
+TTS_MODEL = os.getenv("TTS_MODEL", "gemini-3.8-flash-tts")
+TTS_VOICE = os.getenv("TTS_VOICE", "Kore")
+STT_MODEL = os.getenv("STT_MODEL", "whisper-1")
+IMAGE_MODEL = os.getenv("IMAGE_MODEL", "gpt-image-2")
+MAX_AUDIO_BYTES = 5_000_000
+ENHANCER = """You turn a user's image request (often in Persian) into one precise English prompt for an image model.
+Rules:
+- Keep every subject, count, color, position, style and constraint the user gave. Never drop or contradict one.
+- Fill only what is missing: composition, framing, lighting, materials, background, mood, level of detail.
+- If no style is given, choose the one that fits the request best (photo, illustration, 3D, logo, poster).
+- Text that must appear in the image stays in its original language and spelling, inside quotes. Add no other text.
+- Keep cultural details accurate (for example Iranian clothing or architecture when asked).
+Reply with the prompt only."""
+
+
+class MediaLimiter:
+    """Per-visitor limits (per minute / per day) plus one limit for the whole site."""
+
+    def __init__(self, per_min, per_day, global_day):
+        self.per_min, self.per_day, self.global_day = per_min, per_day, global_day
+        self.hits = defaultdict(deque)
+        self.all = deque()
+
+    def check(self, ip, now):
+        day_ago = now - 86400
+        while self.all and self.all[0] <= day_ago:
+            self.all.popleft()
+        if len(self.all) >= self.global_day:
+            return ("global", self.all[0] + 86400)
+        q = self.hits[ip]
+        while q and q[0] <= day_ago:
+            q.popleft()
+        if len(q) >= self.per_day:
+            return ("day", q[0] + 86400)
+        recent = [t for t in q if t > now - 60]
+        if len(recent) >= self.per_min:
+            return ("minute", recent[0] + 60)
+        q.append(now)
+        self.all.append(now)
+        if len(self.hits) > 5000:
+            for k in [k for k, d in self.hits.items() if not d or d[-1] <= day_ago]:
+                del self.hits[k]
+        return None
+
+
+def _lim(name, a, b, c):
+    p = name.upper()
+    return MediaLimiter(
+        int(os.getenv(p + "_PER_MINUTE", a)), int(os.getenv(p + "_PER_DAY", b)), int(os.getenv(p + "_GLOBAL_PER_DAY", c))
+    )
+
+
+_media = {
+    "tts": _lim("tts", 30, 300, 3000),
+    "stt": _lim("stt", 20, 150, 1000),
+    "image": _lim("image", 3, 15, 100),
+    "prompt": _lim("prompt", 6, 30, 300),
+}
+
+
+def media_gate(kind, http_request):
+    """Returns a 429 response if this visitor is over the limit, else None."""
+    if not API_KEY:
+        raise HTTPException(status_code=503, detail="Backend is not configured.")
+    ip = http_request.client.host if http_request.client else "unknown"
+    now = time.time()
+    blocked = _media[kind].check(ip, now)
+    return limit_response(blocked[0], blocked[1], now) if blocked else None
+
+
+async def upstream_post(path, timeout, **kw):
+    import httpx  # installed together with the openai package
+
+    async with httpx.AsyncClient(timeout=timeout) as c:
+        return await c.post(BASE_URL.rstrip("/") + path, headers={"Authorization": "Bearer " + API_KEY}, **kw)
+
+
+def upstream_error(r):
+    msg = (r.text or "")[:200].replace(API_KEY, "***")
+    return JSONResponse(status_code=502, content={"error": {"message": "Upstream " + str(r.status_code) + ": " + msg}})
+
+
+class TtsRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=2500)
+    voice: str = Field(default="", max_length=30)
+
+
+@app.post("/api/tts")
+async def tts(req: TtsRequest, http_request: Request):
+    blocked = media_gate("tts", http_request)
+    if blocked:
+        return blocked
+    voice = req.voice if re.fullmatch(r"[A-Za-z0-9_-]{1,30}", req.voice or "") else TTS_VOICE
+    r = await upstream_post(
+        "/audio/speech", 60,
+        json={"model": TTS_MODEL, "input": req.text, "voice": voice, "response_format": "mp3"},
+    )
+    if r.status_code != 200 or not r.content or "json" in r.headers.get("content-type", ""):
+        return upstream_error(r)
+    return Response(content=r.content, media_type="audio/mpeg")
+
+
+@app.post("/api/stt")
+async def stt(http_request: Request, ext: str = "wav", lang: str = ""):
+    blocked = media_gate("stt", http_request)
+    if blocked:
+        return blocked
+    if int(http_request.headers.get("content-length") or 0) > MAX_AUDIO_BYTES:
+        raise HTTPException(status_code=413, detail="Audio is too large.")
+    data = await http_request.body()
+    if len(data) > MAX_AUDIO_BYTES:
+        raise HTTPException(status_code=413, detail="Audio is too large.")
+    if len(data) < 1000:
+        raise HTTPException(status_code=400, detail="Audio is too short.")
+    ext = ext if ext in ("wav", "webm", "ogg", "mp4") else "wav"
+    form = {"model": STT_MODEL, "response_format": "json"}
+    if re.fullmatch(r"[a-z]{2}", lang or ""):
+        form["language"] = lang
+    r = await upstream_post(
+        "/audio/transcriptions", 60,
+        files={"file": ("speech." + ext, data, "audio/x-wav" if ext == "wav" else "audio/" + ext)},
+        data=form,
+    )
+    if r.status_code != 200:
+        return upstream_error(r)
+    try:
+        text = str(r.json().get("text", ""))
+    except ValueError:
+        return upstream_error(r)
+    return {"text": text}
+
+
+class PromptRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=1500)
+
+
+@app.post("/api/image-prompt")
+async def image_prompt(req: PromptRequest, http_request: Request):
+    blocked = media_gate("prompt", http_request)
+    if blocked:
+        return blocked
+    r = await upstream_post(
+        "/chat/completions", 60,
+        json={"model": MODEL, "messages": [{"role": "system", "content": ENHANCER}, {"role": "user", "content": req.text}]},
+    )
+    if r.status_code != 200:
+        return upstream_error(r)
+    return Response(content=r.content, media_type="application/json")
+
+
+class ImageRequest(BaseModel):
+    prompt: str = Field(min_length=1, max_length=4000)
+    size: str = Field(default="auto", max_length=12)
+    quality: str = Field(default="auto", max_length=10)
+
+
+@app.post("/api/image")
+async def image(req: ImageRequest, http_request: Request):
+    if not re.fullmatch(r"auto|\d{3,4}x\d{3,4}", req.size) or req.quality not in ("auto", "low", "medium", "high"):
+        raise HTTPException(status_code=400, detail="Unsupported size or quality.")
+    if req.size != "auto":
+        w, h = (int(v) for v in req.size.split("x"))
+        if w * h > 2048 * 2048:
+            raise HTTPException(status_code=400, detail="Image is too large.")
+    blocked = media_gate("image", http_request)
+    if blocked:
+        return blocked
+    r = await upstream_post(
+        "/images/generations", 280,
+        json={"model": IMAGE_MODEL, "prompt": req.prompt, "n": 1, "size": req.size, "quality": req.quality, "output_format": "png"},
+    )
+    if r.status_code != 200:
+        return upstream_error(r)
+    return Response(content=r.content, media_type="application/json")
 
 
 _LITE = Path(__file__).resolve().parent / "index_lite.html"

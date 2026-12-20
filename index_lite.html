@@ -1152,7 +1152,7 @@ try{if(window.speechSynthesis)speechSynthesis.onvoiceschanged=()=>speechSynthesi
 const TTS_DEF={base:'https://api.gapgpt.ir/v1',model:'gemini-3.8-flash-tts',voice:'Kore'};
 const ttsGet=(k,d)=>{try{return localStorage.getItem('ophis_tts_'+k)||d}catch(e){return d}};
 const ttsSet=(k,v)=>{try{localStorage.setItem('ophis_tts_'+k,v)}catch(e){}};
-const ttsOn=()=>ttsGet('on','1')==='1'&&!!KEY;
+const ttsOn=()=>ttsGet('on','1')==='1';
 function voiceToast(m){
   try{
     let d=document.getElementById('vtoast');
@@ -1179,19 +1179,10 @@ function pcmToWav(b64,rate=24000){
   return new Blob([buf],{type:'audio/wav'});
 }
 async function ttsFetch(text,tok){
-  const base=ttsGet('base',TTS_DEF.base).replace(/\/+$/,''),model=ttsGet('model',TTS_DEF.model),voice=ttsGet('voice',TTS_DEF.voice);
+  const voice=ttsGet('voice',TTS_DEF.voice);
   const ctl=new AbortController(),t=setTimeout(()=>ctl.abort(),45000);
   try{
-    let r;
-    if(/googleapis\.com/.test(base)){
-      r=await fetch(base+'/models/'+model+':generateContent',{method:'POST',signal:ctl.signal,headers:{'x-goog-api-key':KEY,'Content-Type':'application/json'},
-        body:JSON.stringify({contents:[{parts:[{text:TTS_STYLE+text}]}],generationConfig:{responseModalities:['AUDIO'],speechConfig:{voiceConfig:{prebuiltVoiceConfig:{voiceName:voice}}}}})});
-      if(!r.ok)throw await httpErr(r);
-      const j=await r.json(),d=j.candidates[0].content.parts.find(p=>p.inlineData).inlineData;
-      return pcmToWav(d.data,+((/rate=(\d+)/.exec(d.mimeType||'')||[])[1])||24000);
-    }
-    r=await fetch(base+'/audio/speech',{method:'POST',signal:ctl.signal,headers:{'Authorization':'Bearer '+KEY,'Content-Type':'application/json'},
-      body:JSON.stringify({model,input:TTS_STYLE+text,voice,response_format:'mp3'})});
+    const r=await fetch('/api/tts',{method:'POST',signal:ctl.signal,headers:{'Content-Type':'application/json'},body:JSON.stringify({text:TTS_STYLE+text,voice})});
     if(!r.ok)throw await httpErr(r);
     const b=await r.blob();
     if(!b.size||/json|text/.test(b.type))throw new Error('bad audio');
@@ -1282,7 +1273,7 @@ function WhisperSR(){
           fd.append('response_format','json');
           const lg=(s.lang||'').split('-')[0];if(lg)fd.append('language',lg);
           const ctl=new AbortController(),tm=setTimeout(()=>ctl.abort(),45000);
-          let r;try{r=await fetch(sttGet('base',STT_DEF.base).replace(/\/+$/,'')+'/audio/transcriptions',{method:'POST',signal:ctl.signal,headers:{'Authorization':'Bearer '+KEY},body:fd})}finally{clearTimeout(tm)}
+          let r;try{r=await fetch('/api/stt?ext='+ext+'&lang='+encodeURIComponent(lg),{method:'POST',signal:ctl.signal,headers:{'Content-Type':'application/octet-stream'},body:up})}finally{clearTimeout(tm)}
           if(!r.ok)throw await httpErr(r);
           const j=await r.json(),text=String(j.text||'').trim();
           if(aborted){end();return}
@@ -1311,7 +1302,7 @@ function WhisperSR(){
 }
 function pickSR(){
   const N=window.SpeechRecognition||window.webkitSpeechRecognition;
-  const ok=sttGet('on','1')==='1'&&KEY&&!WSTT.bad&&navigator.mediaDevices&&window.MediaRecorder;
+  const ok=sttGet('on','1')==='1'&&!WSTT.bad&&navigator.mediaDevices&&window.MediaRecorder;
   return ok?WhisperSR:N;
 }
 function speakIt(t){try{if(localStorage.getItem('ophis_speak')==='1')speakText(t)}catch(e){}}
@@ -1448,9 +1439,12 @@ Reply with the prompt only.`;
 async function apiPost(path,body,ms){
   const ctl=new AbortController(),t=setTimeout(()=>ctl.abort(),ms);
   try{
-    const r=await fetch(IMG_API+path,{method:'POST',signal:ctl.signal,headers:{'Authorization':'Bearer '+KEY,'Content-Type':'application/json'},body:JSON.stringify(body)});
+    const isImg=path==='/images/generations';
+    const payload=isImg?{prompt:body.prompt,size:body.size,quality:body.quality}:{text:body.messages[body.messages.length-1].content};
+    const r=await fetch(isImg?'/api/image':'/api/image-prompt',{method:'POST',signal:ctl.signal,headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
     const j=await r.json().catch(()=>({}));
-    if(!r.ok)throw new Error('HTTP '+r.status+': '+((j.error&&j.error.message)||r.statusText));
+    if(r.status===429)throw new Error('Limit reached for now. Please try again later.');
+    if(!r.ok)throw new Error('HTTP '+r.status+': '+((j.error&&j.error.message)||(typeof j.detail==='string'&&j.detail)||r.statusText));
     return j;
   }catch(e){
     if(e.name==='AbortError')throw new Error('The request timed out.');
@@ -1458,7 +1452,6 @@ async function apiPost(path,body,ms){
   }finally{clearTimeout(t)}
 }
 async function gptImage(text,o){
-  if(!KEY)throw new Error('This image mode is not connected to the backend yet. Choose the Free (online) mode.');
   let prompt=text,note='';
   if(o.enhance==='on'){
     try{
