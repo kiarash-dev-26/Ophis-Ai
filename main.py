@@ -23,6 +23,7 @@ load_dotenv()
 API_KEY = os.getenv("GAPGPT_API_KEY", "").strip()
 BASE_URL = os.getenv("GAPGPT_BASE_URL", "https://api.gapgpt.ir/v1").strip()
 MODEL = os.getenv("GAPGPT_MODEL", "gpt-6-luna").strip()
+TAVILY_API_KEY = os.getenv("TAVILY_API_KEY", "").strip()
 APP_ENV = os.getenv("APP_ENV", "development").strip().lower()
 
 # In production, set CORS_ORIGINS to the exact HTTPS origin(s) of the Ophis website.
