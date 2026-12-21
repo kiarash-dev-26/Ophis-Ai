@@ -238,13 +238,44 @@ def run_turn(req):
                         msg["content"] = text + "\n\nAttached file " + str(extra.get("name", "")) + ":\n" + str(extra.get("text", ""))
                     body = json.dumps(payload).encode("utf-8")
                     flags["used"] = True
+            
+            hdrs = {} if isinstance(r, str) else dict(r.header_items())
+
+            if not fake and body:
+                try:
+                    payload = json.loads(
+                        body.decode("utf-8") if isinstance(body, bytes) else body
+                    )
+
+                    if isinstance(payload, dict):
+                        searched = _ophis_web_search(
+                            payload, url, hdrs, timeout, real_urlopen
+                        )
+
+                        if searched:
+                            body = json.dumps(
+                                payload, ensure_ascii=False
+                            ).encode("utf-8")
+
+                except Exception:
+                    pass
+
             if fake:
                 flags["last_body"] = body.decode("utf-8") if isinstance(body, bytes) else str(body)
-                return _FakeResp(json.dumps({"choices": [{"message": {"role": "assistant", "content": fake}}]}).encode())
-            hdrs = {} if isinstance(r, str) else dict(r.header_items())
-            r = urllib.request.Request(url, data=body, headers=hdrs, method="POST")
+                return _FakeResp(json.dumps({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": fake
+                        }
+                    }]
+                }).encode())
+
+            r = urllib.request.Request(
+                url, data=body, headers=hdrs, method="POST"
+            )
             return real_urlopen(r, timeout=timeout, **kw)
-        return real_urlopen(r, data=data, timeout=timeout, **kw)
+
 
     class _FakeResp(io.BytesIO):
         status = 200
