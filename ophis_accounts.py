@@ -77,6 +77,17 @@ class Store:
             self.dir = os.path.join(tempfile.gettempdir(), "ophis_data")
             os.makedirs(self.dir, exist_ok=True)
         self.mounted = os.path.ismount(self.dir)
+        # A small marker file records when this folder was first used. If it survives a
+        # redeploy with the same time, the folder really is permanent storage.
+        marker = os.path.join(self.dir, ".ophis_marker")
+        if not os.path.exists(marker):
+            with open(marker, "w") as f:
+                f.write(str(time.time()))
+        try:
+            with open(marker) as f:
+                self.marker_time = float(f.read().strip())
+        except (OSError, ValueError):
+            self.marker_time = os.path.getmtime(marker)
         self.db_path = os.path.join(self.dir, "ophis.db")
         self._lock = threading.Lock()
         with self._conn() as c:
@@ -260,6 +271,8 @@ class Store:
             "wanted_folder": self.requested,
             "using_wanted_folder": self.dir == self.requested,
             "is_separate_disk": self.mounted,
+            "folder_first_used_utc": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(self.marker_time)),
+            "folder_age_hours": round((time.time() - self.marker_time) / 3600, 2),
             "database_mb": round(size / 1048576, 2),
             "free_mb": int(shutil.disk_usage(self.dir).free / 1048576),
         }
