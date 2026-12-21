@@ -617,6 +617,232 @@ async def image_result(job_id: str):
     return Response(content=job["body"], media_type="application/json")
 
 
+# ---------------------------------------------------------------------------
+# Accounts and saved chats (stored on the server disk, see ophis_accounts.py)
+# ---------------------------------------------------------------------------
+DATA_DIR = os.getenv("DATA_DIR", "/data")
+REG_PER_HOUR = int(os.getenv("REGISTER_PER_HOUR", "5"))  # new accounts per visitor
+_store = None
+_STORE_STATUS = {"invalid": 400, "exists": 409, "quota": 413, "disk_full": 507}
+
+
+def store():
+    global _store
+    if _store is None:
+        try:
+            import ophis_accounts
+
+            _store = ophis_accounts.Store(
+                DATA_DIR,
+                max_users=int(os.getenv("MAX_USERS", "1000")),
+                max_chats=int(os.getenv("MAX_CHATS_PER_USER", "500")),
+                max_user_bytes=int(os.getenv("MAX_USER_BYTES", "20000000")),
+                db_soft_limit_mb=int(os.getenv("DB_SOFT_LIMIT_MB", "800")),
+            )
+        except Exception:
+            raise HTTPException(status_code=503, detail="Accounts are not available right now.")
+    return _store
+
+
+async def db(fn, *args):
+    """Run a database call in a thread and turn storage errors into clean HTTP errors."""
+    try:
+        return await asyncio.to_thread(fn, *args)
+    except Exception as exc:
+        if exc.__class__.__name__ == "StoreError":
+            raise HTTPException(status_code=_STORE_STATUS.get(exc.code, 400), detail=exc.message)
+        raise
+
+
+class Window:
+    """Counts events per key inside a sliding time window."""
+
+    def __init__(self):
+        self.d = defaultdict(deque)
+
+    def blocked(self, key, limit, seconds, now):
+        q = self.d.get(key)
+        if not q:
+            return None
+        while q and q[0] <= now - seconds:
+            q.popleft()
+        return q[0] + seconds if len(q) >= limit else None
+
+    def add(self, key, now):
+        self.d[key].append(now)
+        if len(self.d) > 5000:
+            for k in [k for k, q in self.d.items() if not q or q[-1] < now - 3600]:
+                del self.d[k]
+
+
+_reg_win, _fail_win = Window(), Window()
+
+
+def client_ip(http_request):
+    return http_request.client.host if http_request.client else "unknown"
+
+
+def bearer(http_request):
+    h = http_request.headers.get("authorization", "")
+    return h[7:].strip() if h.lower().startswith("bearer ") else ""
+
+
+async def auth_user(http_request):
+    token = bearer(http_request)
+    user = await db(store().user_for_token, token) if token else None
+    if not user:
+        raise HTTPException(status_code=401, detail="Please log in.")
+    return user  # (user id, username)
+
+
+class AccountRequest(BaseModel):
+    username: str = Field(max_length=64)
+    password: str = Field(max_length=200)
+
+
+class ChatPut(BaseModel):
+    title: str = Field(default="", max_length=200)
+    data: str = Field(max_length=2_000_000)
+    updated: float | None = None
+
+
+class ChatImport(BaseModel):
+    chats: list[dict]
+
+
+class StatePut(BaseModel):
+    data: str = Field(max_length=3_000_000)
+
+
+@app.post("/api/account/register")
+async def register(req: AccountRequest, http_request: Request):
+    ip, now = client_ip(http_request), time.time()
+    wait = _reg_win.blocked(ip, REG_PER_HOUR, 3600, now)
+    if wait:
+        return limit_response("register", wait, now)
+    _reg_win.add(ip, now)
+    uid = await db(store().create_user, req.username, req.password)
+    return {"token": await db(store().new_session, uid), "username": req.username}
+
+
+@app.post("/api/account/login")
+async def login(req: AccountRequest, http_request: Request):
+    ip, now = client_ip(http_request), time.time()
+    ukey = "u:" + req.username.lower()
+    waits = [w for w in (_fail_win.blocked("ip:" + ip, 15, 900, now), _fail_win.blocked(ukey, 10, 900, now)) if w]
+    if waits:
+        return limit_response("login", max(waits), now)
+    uid = await db(store().verify_user, req.username, req.password)
+    if uid is None:
+        _fail_win.add("ip:" + ip, now)
+        _fail_win.add(ukey, now)
+        raise HTTPException(status_code=401, detail="Wrong username or password.")
+    token = await db(store().new_session, uid)
+    user = await db(store().user_for_token, token)
+    return {"token": token, "username": user[1]}
+
+
+@app.post("/api/account/logout")
+async def logout(http_request: Request):
+    await db(store().end_session, bearer(http_request))
+    return {"ok": True}
+
+
+@app.get("/api/account/me")
+async def me(http_request: Request):
+    _uid, name = await auth_user(http_request)
+    return {"username": name}
+
+
+@app.get("/api/chats")
+async def chats_list(http_request: Request):
+    uid, _ = await auth_user(http_request)
+    return {"chats": await db(store().list_chats, uid)}
+
+
+@app.get("/api/chats/{chat_id}")
+async def chats_get(chat_id: str, http_request: Request):
+    uid, _ = await auth_user(http_request)
+    chat = await db(store().get_chat, uid, chat_id)
+    if chat is None:
+        raise HTTPException(status_code=404, detail="Chat not found.")
+    return chat
+
+
+@app.put("/api/chats/{chat_id}")
+async def chats_put(chat_id: str, req: ChatPut, http_request: Request):
+    uid, _ = await auth_user(http_request)
+    await db(store().put_chat, uid, chat_id, req.title, req.data, req.updated)
+    return {"ok": True}
+
+
+@app.delete("/api/chats/{chat_id}")
+async def chats_delete(chat_id: str, http_request: Request):
+    uid, _ = await auth_user(http_request)
+    return {"deleted": await db(store().delete_chat, uid, chat_id)}
+
+
+@app.post("/api/chats-import")
+async def chats_import(req: ChatImport, http_request: Request):
+    uid, _ = await auth_user(http_request)
+    return {"imported": await db(store().import_chats, uid, req.chats)}
+
+
+@app.get("/api/state")
+async def state_get(http_request: Request):
+    uid, _ = await auth_user(http_request)
+    row = await db(store().get_state, uid)
+    return {"data": row["data"] if row else None, "updated": row["updated"] if row else None}
+
+
+@app.put("/api/state")
+async def state_put(req: StatePut, http_request: Request):
+    uid, _ = await auth_user(http_request)
+    await db(store().put_state, uid, req.data)
+    return {"ok": True}
+
+
+@app.get("/api/storage-check")
+async def storage_check():
+    """Open this address to see where saved data goes and whether the disk is connected."""
+    return await db(store().info)
+
+
+_NET_HOSTS = [
+    "https://supabase.com",
+    "https://turso.tech",
+    "https://upstash.com",
+    "https://neon.tech",
+    "https://api.cloudflare.com",
+    "https://firestore.googleapis.com",
+]
+_net_cache = {"t": 0.0, "v": None}
+
+
+async def _probe(client, url):
+    t0 = time.time()
+    try:
+        r = await client.get(url, follow_redirects=False)
+        return {"site": url, "reachable": True, "http_status": r.status_code, "ms": int((time.time() - t0) * 1000)}
+    except Exception as exc:
+        return {"site": url, "reachable": False, "error": type(exc).__name__, "ms": int((time.time() - t0) * 1000)}
+
+
+@app.get("/api/net-check")
+async def net_check():
+    """Which outside services can this server reach? (Any HTTP answer counts as reachable.)"""
+    import httpx
+
+    now = time.time()
+    if _net_cache["v"] is not None and now - _net_cache["t"] < 60:
+        return _net_cache["v"]
+    async with httpx.AsyncClient(timeout=6) as client:
+        results = await asyncio.gather(*[_probe(client, u) for u in _NET_HOSTS])
+    v = {"results": results}
+    _net_cache["t"], _net_cache["v"] = now, v
+    return v
+
+
 _LITE = Path(__file__).resolve().parent / "index_lite.html"
 
 

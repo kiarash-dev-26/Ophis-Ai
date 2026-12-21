@@ -1,0 +1,265 @@
+"""Accounts and saved data for Ophis (SQLite, standard library only).
+
+Everything lives in one file, ophis.db, inside the data folder (the Gerdoo disk, /data).
+Passwords are never stored: only a salted scrypt hash. Login tokens are stored only as
+a SHA-256 hash, so a copy of the database cannot be used to log in.
+"""
+import base64
+import hashlib
+import hmac
+import os
+import re
+import secrets
+import shutil
+import sqlite3
+import tempfile
+import threading
+import time
+from contextlib import contextmanager
+
+USERNAME_RE = re.compile(r"[A-Za-z0-9_.-]{3,32}")
+CHAT_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+SESSION_DAYS = 60
+MAX_SESSIONS_PER_USER = 10
+
+
+class StoreError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code, self.message = code, message
+
+
+def _b64(b):
+    return base64.b64encode(b).decode("ascii")
+
+
+def _kdf(kind, password, salt):
+    pw = password.encode("utf-8")
+    if kind == "scrypt":
+        return hashlib.scrypt(pw, salt=salt, n=2**14, r=8, p=1, dklen=32, maxmem=64 * 1024 * 1024)
+    return hashlib.pbkdf2_hmac("sha256", pw, salt, 200_000, 32)
+
+
+def hash_password(password):
+    kind = "scrypt" if hasattr(hashlib, "scrypt") else "pbkdf2"
+    salt = secrets.token_bytes(16)
+    return kind + "$" + _b64(salt) + "$" + _b64(_kdf(kind, password, salt))
+
+
+def verify_password(password, stored):
+    try:
+        kind, s, h = stored.split("$")
+        return hmac.compare_digest(_kdf(kind, password, base64.b64decode(s)), base64.b64decode(h))
+    except Exception:
+        return False
+
+
+_DUMMY = None
+
+
+def _token_hash(token):
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+class Store:
+    def __init__(self, data_dir, max_users=1000, max_chats=500, max_user_bytes=20_000_000, db_soft_limit_mb=800):
+        self.max_users, self.max_chats = max_users, max_chats
+        self.max_user_bytes, self.soft_limit = max_user_bytes, db_soft_limit_mb * 1024 * 1024
+        self.requested = data_dir
+        try:
+            os.makedirs(data_dir, exist_ok=True)
+            probe = os.path.join(data_dir, ".write_test")
+            with open(probe, "w") as f:
+                f.write("ok")
+            os.remove(probe)
+            self.dir = data_dir
+        except OSError:
+            self.dir = os.path.join(tempfile.gettempdir(), "ophis_data")
+            os.makedirs(self.dir, exist_ok=True)
+        self.mounted = os.path.ismount(self.dir)
+        self.db_path = os.path.join(self.dir, "ophis.db")
+        self._lock = threading.Lock()
+        with self._conn() as c:
+            c.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS users(
+                    id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                    pw TEXT NOT NULL, created REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS sessions(
+                    token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL, created REAL NOT NULL, last_used REAL NOT NULL);
+                CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
+                CREATE TABLE IF NOT EXISTS chats(
+                    user_id INTEGER NOT NULL, id TEXT NOT NULL, title TEXT NOT NULL, data TEXT NOT NULL,
+                    updated REAL NOT NULL, PRIMARY KEY(user_id, id));
+                CREATE TABLE IF NOT EXISTS state(
+                    user_id INTEGER PRIMARY KEY, data TEXT NOT NULL, updated REAL NOT NULL);
+                """
+            )
+
+    @contextmanager
+    def _conn(self):
+        c = sqlite3.connect(self.db_path, timeout=10)
+        c.row_factory = sqlite3.Row
+        try:
+            yield c
+            c.commit()
+        except Exception:
+            c.rollback()
+            raise
+        finally:
+            c.close()
+
+    def _check_space(self):
+        size = os.path.getsize(self.db_path) if os.path.exists(self.db_path) else 0
+        if size > self.soft_limit or shutil.disk_usage(self.dir).free < 20 * 1024 * 1024:
+            raise StoreError("disk_full", "Storage is full right now. Please try again later.")
+
+    # ---- accounts ----
+    def create_user(self, username, password):
+        if not USERNAME_RE.fullmatch(username or ""):
+            raise StoreError("invalid", "Username must be 3-32 letters, digits, dots, dashes or underscores.")
+        if not (8 <= len(password or "") <= 128):
+            raise StoreError("invalid", "Password must be 8 to 128 characters.")
+        self._check_space()
+        pw = hash_password(password)  # slow on purpose, done outside the lock
+        with self._lock, self._conn() as c:
+            if c.execute("SELECT COUNT(*) FROM users").fetchone()[0] >= self.max_users:
+                raise StoreError("quota", "Registration is closed for now.")
+            try:
+                return c.execute("INSERT INTO users(username,pw,created) VALUES(?,?,?)", (username, pw, time.time())).lastrowid
+            except sqlite3.IntegrityError:
+                raise StoreError("exists", "That username is already taken.")
+
+    def verify_user(self, username, password):
+        global _DUMMY
+        with self._conn() as c:
+            row = c.execute("SELECT id,pw FROM users WHERE username=?", (username or "",)).fetchone()
+        if row is None:
+            _DUMMY = _DUMMY or hash_password("dummy-password")
+            verify_password(password or "", _DUMMY)  # same work, so timing does not reveal who exists
+            return None
+        return row["id"] if verify_password(password or "", row["pw"]) else None
+
+    def new_session(self, user_id):
+        token = secrets.token_urlsafe(32)
+        now = time.time()
+        with self._lock, self._conn() as c:
+            c.execute("INSERT INTO sessions VALUES(?,?,?,?)", (_token_hash(token), user_id, now, now))
+            c.execute(
+                "DELETE FROM sessions WHERE user_id=? AND token_hash NOT IN "
+                "(SELECT token_hash FROM sessions WHERE user_id=? ORDER BY last_used DESC LIMIT ?)",
+                (user_id, user_id, MAX_SESSIONS_PER_USER),
+            )
+        return token
+
+    def user_for_token(self, token):
+        if not token or len(token) > 200:
+            return None
+        h, now = _token_hash(token), time.time()
+        with self._lock, self._conn() as c:
+            row = c.execute(
+                "SELECT s.last_used, u.id, u.username FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=?", (h,)
+            ).fetchone()
+            if row is None:
+                return None
+            if now - row["last_used"] > SESSION_DAYS * 86400:
+                c.execute("DELETE FROM sessions WHERE token_hash=?", (h,))
+                return None
+            if now - row["last_used"] > 3600:
+                c.execute("UPDATE sessions SET last_used=? WHERE token_hash=?", (now, h))
+            return (row["id"], row["username"])
+
+    def end_session(self, token):
+        with self._lock, self._conn() as c:
+            c.execute("DELETE FROM sessions WHERE token_hash=?", (_token_hash(token or ""),))
+
+    # ---- chats ----
+    @staticmethod
+    def _check_chat(chat_id, title, data):
+        if not CHAT_ID_RE.fullmatch(chat_id or ""):
+            raise StoreError("invalid", "Bad chat id.")
+        if not isinstance(title, str) or not isinstance(data, str) or len(title) > 200 or len(data) > 2_000_000:
+            raise StoreError("invalid", "Chat is too large or malformed.")
+
+    def _upsert_chat(self, c, uid, chat_id, title, data, updated, keep_newer=False):
+        old = c.execute("SELECT updated, length(data) AS n FROM chats WHERE user_id=? AND id=?", (uid, chat_id)).fetchone()
+        if old is not None and keep_newer and old["updated"] >= updated:
+            return False
+        if old is None and c.execute("SELECT COUNT(*) FROM chats WHERE user_id=?", (uid,)).fetchone()[0] >= self.max_chats:
+            raise StoreError("quota", "You reached the maximum number of saved chats.")
+        used = c.execute("SELECT COALESCE(SUM(length(data)),0) FROM chats WHERE user_id=?", (uid,)).fetchone()[0]
+        if used - (old["n"] if old else 0) + len(data) > self.max_user_bytes:
+            raise StoreError("quota", "Your saved chats take too much space. Please delete some.")
+        c.execute(
+            "INSERT INTO chats(user_id,id,title,data,updated) VALUES(?,?,?,?,?) "
+            "ON CONFLICT(user_id,id) DO UPDATE SET title=excluded.title, data=excluded.data, updated=excluded.updated",
+            (uid, chat_id, title, data, updated),
+        )
+        return True
+
+    def put_chat(self, uid, chat_id, title, data, updated=None):
+        self._check_chat(chat_id, title, data)
+        self._check_space()
+        with self._lock, self._conn() as c:
+            self._upsert_chat(c, uid, chat_id, title, data, updated or time.time())
+
+    def import_chats(self, uid, chats):
+        if not isinstance(chats, list) or len(chats) > 200:
+            raise StoreError("invalid", "Too many chats at once.")
+        total = 0
+        for ch in chats:
+            if not isinstance(ch, dict):
+                raise StoreError("invalid", "Malformed chat.")
+            self._check_chat(str(ch.get("id", "")), ch.get("title", ""), ch.get("data", ""))
+            total += len(ch["data"])
+        if total > 5_000_000:
+            raise StoreError("invalid", "Too much data at once.")
+        self._check_space()
+        n = 0
+        with self._lock, self._conn() as c:
+            for ch in chats:
+                upd = ch.get("updated")
+                upd = float(upd) if isinstance(upd, (int, float)) else time.time()
+                n += 1 if self._upsert_chat(c, uid, str(ch["id"]), ch["title"], ch["data"], upd, keep_newer=True) else 0
+        return n
+
+    def list_chats(self, uid):
+        with self._conn() as c:
+            return [dict(r) for r in c.execute("SELECT id,title,updated FROM chats WHERE user_id=? ORDER BY updated DESC", (uid,))]
+
+    def get_chat(self, uid, chat_id):
+        with self._conn() as c:
+            r = c.execute("SELECT id,title,data,updated FROM chats WHERE user_id=? AND id=?", (uid, chat_id)).fetchone()
+        return dict(r) if r else None
+
+    def delete_chat(self, uid, chat_id):
+        with self._lock, self._conn() as c:
+            return c.execute("DELETE FROM chats WHERE user_id=? AND id=?", (uid, chat_id)).rowcount > 0
+
+    # ---- Ophis memory (notes, goals ...) per account ----
+    def put_state(self, uid, data):
+        if not isinstance(data, str) or len(data) > 3_000_000:
+            raise StoreError("invalid", "Memory data is too large.")
+        self._check_space()
+        with self._lock, self._conn() as c:
+            c.execute(
+                "INSERT INTO state(user_id,data,updated) VALUES(?,?,?) "
+                "ON CONFLICT(user_id) DO UPDATE SET data=excluded.data, updated=excluded.updated",
+                (uid, data, time.time()),
+            )
+
+    def get_state(self, uid):
+        with self._conn() as c:
+            r = c.execute("SELECT data,updated FROM state WHERE user_id=?", (uid,)).fetchone()
+        return dict(r) if r else None
+
+    def info(self):
+        size = os.path.getsize(self.db_path) if os.path.exists(self.db_path) else 0
+        return {
+            "folder": self.dir,
+            "wanted_folder": self.requested,
+            "using_wanted_folder": self.dir == self.requested,
+            "is_separate_disk": self.mounted,
+            "database_mb": round(size / 1048576, 2),
+            "free_mb": int(shutil.disk_usage(self.dir).free / 1048576),
+        }
