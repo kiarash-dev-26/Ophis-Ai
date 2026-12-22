@@ -259,6 +259,13 @@ def run_turn(req, emit=None):
 
     flags = {"ai_attempted": False, "used": False}
     extra = req.get("extra") if isinstance(req.get("extra"), dict) else None
+    # Size limits keep attachments from burning the free quota or the server's memory.
+    if extra:
+        imgs = [str(x) for x in (extra.get("images") or [])][:6]
+        extra["images"] = imgs
+        if (len(str(extra.get("image", ""))) > 1_500_000 or sum(len(x) for x in imgs) > 4_000_000
+                or len(str(extra.get("text", ""))) > 60_000):
+            extra = None
     ai_allowed = bool(req.get("ai_allowed", True))
     fake = os.environ.get("OPHIS_TEST_FAKE_AI")  # used only by automated tests
     real_urlopen = urllib.request.urlopen
@@ -276,7 +283,10 @@ def run_turn(req, emit=None):
                 if users:
                     msg = users[-1]
                     text = str(msg.get("content", ""))
-                    if extra.get("image"):
+                    if extra.get("images"):
+                        msg["content"] = [{"type": "text", "text": text + "\n\n" + str(extra.get("note", ""))}] + [
+                            {"type": "image_url", "image_url": {"url": u}} for u in extra["images"]]
+                    elif extra.get("image"):
                         msg["content"] = [{"type": "text", "text": text},
                                           {"type": "image_url", "image_url": {"url": str(extra["image"])}}]
                     else:
@@ -284,7 +294,9 @@ def run_turn(req, emit=None):
                     body = json.dumps(payload).encode("utf-8")
                     flags["used"] = True
             hdrs = {} if isinstance(r, str) else dict(r.header_items())
-            if not fake and body:
+            # the body may have changed size (attachment added): let urllib recompute the length
+            hdrs = {k: v for k, v in hdrs.items() if k.lower() != "content-length"}
+            if not fake and body and not extra:
                 # Web search (Tavily): decided and done once per message, even if the engine retries.
                 try:
                     payload = json.loads(body.decode("utf-8") if isinstance(body, bytes) else body)
