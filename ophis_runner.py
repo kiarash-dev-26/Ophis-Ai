@@ -80,7 +80,10 @@ def dump_state(state_dir, work):
         s = json.dumps({"state.json": out["state.json"]}, ensure_ascii=False)
     return s
 
+
 def _ophis_web_search(payload, url, headers, timeout, real_urlopen):
+    if os.environ.get("WEB_SEARCH", "1") == "0":  # quick off switch
+        return False
     key = os.environ.get("TAVILY_API_KEY", "").strip()
     messages = payload.get("messages", [])
 
@@ -199,7 +202,49 @@ def _ophis_web_search(payload, url, headers, timeout, real_urlopen):
         return False
 
 
-def run_turn(req):
+def _stream_call(real_urlopen, url, body, hdrs, timeout, kw, emit):
+    """Ask the model for a streamed answer, pass every piece to emit(), and hand the engine
+    one complete answer in the normal (non-streamed) shape, so the engine logic is unchanged."""
+    payload = json.loads(body.decode("utf-8") if isinstance(body, bytes) else body)
+    payload["stream"] = True
+    emit({"reset": True})  # a retry starts over: tell the page to clear partial text
+    try:
+        resp = real_urlopen(
+            urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=hdrs, method="POST"),
+            timeout=timeout, **kw)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (400, 422):  # this provider may not support streaming: ask the normal way
+            return real_urlopen(urllib.request.Request(url, data=body, headers=hdrs, method="POST"), timeout=timeout, **kw)
+        raise
+    if "text/event-stream" not in str(getattr(resp, "headers", {}).get("Content-Type", "")):
+        return resp  # a normal JSON answer
+    parts = []
+    for raw in resp:
+        line = raw.decode("utf-8", "replace").strip()
+        if not line.startswith("data:"):
+            continue
+        d = line[5:].strip()
+        if d == "[DONE]":
+            break
+        try:
+            ev = json.loads(d)
+        except ValueError:
+            continue
+        ch = (ev.get("choices") or [{}])[0] if isinstance(ev, dict) else {}
+        piece = (ch.get("delta") or {}).get("content")
+        if piece is None and isinstance(ch.get("message"), dict):
+            piece = ch["message"].get("content")
+        if piece:
+            parts.append(piece)
+            emit({"d": piece})
+    try:
+        resp.close()
+    except Exception:
+        pass
+    return io.BytesIO(json.dumps({"choices": [{"message": {"role": "assistant", "content": "".join(parts)}}]}).encode("utf-8"))
+
+
+def run_turn(req, emit=None):
     t0 = time.time()
     real_stdout = sys.stdout
     sys.stdout = sys.stderr  # the engine must never pollute our JSON output
@@ -238,45 +283,33 @@ def run_turn(req):
                         msg["content"] = text + "\n\nAttached file " + str(extra.get("name", "")) + ":\n" + str(extra.get("text", ""))
                     body = json.dumps(payload).encode("utf-8")
                     flags["used"] = True
-            
             hdrs = {} if isinstance(r, str) else dict(r.header_items())
-
             if not fake and body:
+                # Web search (Tavily): decided and done once per message, even if the engine retries.
                 try:
-                    payload = json.loads(
-                        body.decode("utf-8") if isinstance(body, bytes) else body
-                    )
-
+                    payload = json.loads(body.decode("utf-8") if isinstance(body, bytes) else body)
                     if isinstance(payload, dict):
-                        searched = _ophis_web_search(
-                            payload, url, hdrs, timeout, real_urlopen
-                        )
-
-                        if searched:
-                            body = json.dumps(
-                                payload, ensure_ascii=False
-                            ).encode("utf-8")
-
+                        if flags.get("web") is None:
+                            searched = _ophis_web_search(payload, url, hdrs, timeout, real_urlopen)
+                            flags["web"] = payload["messages"] if searched else False
+                        elif flags["web"]:
+                            payload["messages"] = flags["web"]
+                        if flags["web"]:
+                            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
                 except Exception:
                     pass
-
             if fake:
                 flags["last_body"] = body.decode("utf-8") if isinstance(body, bytes) else str(body)
-                return _FakeResp(json.dumps({
-                    "choices": [{
-                        "message": {
-                            "role": "assistant",
-                            "content": fake
-                        }
-                    }]
-                }).encode())
-
-            r = urllib.request.Request(
-                url, data=body, headers=hdrs, method="POST"
-            )
+                if emit:  # tests: pretend the model typed its answer word by word
+                    emit({"reset": True})
+                    for word in fake.split(" "):
+                        emit({"d": word + " "})
+                        time.sleep(0.02)
+                return _FakeResp(json.dumps({"choices": [{"message": {"role": "assistant", "content": fake}}]}).encode())
+            if emit and body:
+                return _stream_call(real_urlopen, url, body, hdrs, timeout, kw, emit)
+            r = urllib.request.Request(url, data=body, headers=hdrs, method="POST")
             return real_urlopen(r, timeout=timeout, **kw)
-
-        # Preserve normal urllib behavior for every non-chat-completions request.
         return real_urlopen(r, data=data, timeout=timeout, **kw)
 
     class _FakeResp(io.BytesIO):
@@ -328,24 +361,42 @@ def serve():
         if not line:
             continue
         out.flush()
+        req = json.loads(line)
+        streaming = bool(req.get("stream"))
         r_fd, w_fd = os.pipe()
         pid = os.fork()
         if pid == 0:
             os.close(r_fd)
+            w = os.fdopen(w_fd, "wb")
+
+            def send(obj):
+                w.write(json.dumps(obj, ensure_ascii=False).encode("utf-8") + b"\n")
+                w.flush()
+
             try:
-                result = run_turn(json.loads(line))
+                result = run_turn(req, emit=send if streaming else None)
             except BaseException as exc:
                 result = {"reply": "Error: " + type(exc).__name__, "state": "", "ai_attempted": False, "used": False, "seconds": 0}
-            with os.fdopen(w_fd, "wb") as w:
-                w.write(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+            send({"final": result} if streaming else result)
+            w.close()
             os._exit(0)
         os.close(w_fd)
+        crashed = json.dumps({"reply": "Error: engine crashed", "state": "", "ai_attempted": False, "used": False, "seconds": 0})
+        got_final = False
         with os.fdopen(r_fd, "rb") as rd:
-            data = rd.read()
+            if streaming:
+                for raw in rd:  # pass each line on at once, so the page can show the answer growing
+                    got_final = got_final or raw.startswith(b'{"final"')
+                    out.write(raw.decode("utf-8"))
+                    out.flush()
+            else:
+                data = rd.read().decode("utf-8").strip()
         os.waitpid(pid, 0)
-        text = data.decode("utf-8") if data else json.dumps(
-            {"reply": "Error: engine crashed", "state": "", "ai_attempted": False, "used": False, "seconds": 0})
-        out.write(text + "\n")
+        if streaming:
+            if not got_final:
+                out.write(json.dumps({"final": json.loads(crashed)}) + "\n")
+        else:
+            out.write((data or crashed) + "\n")
         out.flush()
 
 

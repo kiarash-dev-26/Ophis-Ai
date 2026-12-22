@@ -177,6 +177,19 @@ class WarmWorker:
             raise RuntimeError("worker died")
         return json.loads(line.decode("utf-8"))
 
+    async def ask_stream(self, payload):
+        """Yield the lines the worker sends while it works; the last one holds "final"."""
+        self.proc.stdin.write(json.dumps(payload).encode("utf-8") + b"\n")
+        await self.proc.stdin.drain()
+        while True:
+            line = await asyncio.wait_for(self.proc.stdout.readline(), timeout=TALK_TIMEOUT)
+            if not line:
+                raise RuntimeError("worker died")
+            ev = json.loads(line.decode("utf-8"))
+            yield ev
+            if "final" in ev:
+                return
+
     def kill(self):
         try:
             self.proc.kill()
@@ -363,6 +376,68 @@ async def talk(req: TalkRequest, http_request: Request):
         "state": result.get("state", ""),
         "used": bool(result.get("used")),
     }
+
+
+def _ndjson(obj):
+    return (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def _finish_talk(ip, ai_ok, result):
+    """Same accounting as /api/talk, for the streamed version. Returns the last event to send."""
+    if result.get("ai_attempted"):
+        t = time.time()
+        if ai_ok:
+            record_hit(ip, t)
+        else:
+            scope, reset_at = peek_limits(ip, t) or ("minute", t + 60)
+            return {"limit": {"error": "rate_limited", "scope": scope, "reset_at": int(reset_at)}}
+    return {"final": {"reply": result.get("reply", ""), "state": result.get("state", ""), "used": bool(result.get("used"))}}
+
+
+@app.post("/api/talk-stream")
+async def talk_stream(req: TalkRequest, http_request: Request):
+    """Like /api/talk, but the answer arrives as it is written (one JSON object per line)."""
+    ip = http_request.client.host if http_request.client else "unknown"
+    now = time.time()
+    burst = talk_burst_blocked(ip, now)
+    if burst:
+        return limit_response("minute", burst, now)
+    if req.extra is not None and len(json.dumps(req.extra)) > 8_000_000:
+        raise HTTPException(status_code=413, detail="Attachment is too large.")
+    ai_ok = peek_limits(ip, now) is None
+    payload = {"text": req.text, "state": req.state, "extra": req.extra, "ai_allowed": ai_ok, "stream": True}
+
+    async def events():
+        if not _workers:  # no warm worker yet: no live typing, but the answer still arrives
+            try:
+                res = await run_engine({**payload, "stream": False})
+                yield _ndjson(_finish_talk(ip, ai_ok, res))
+            except HTTPException:
+                yield _ndjson({"error": "engine"})
+            return
+        w = await _pool.get()
+        finished = False
+        try:
+            async for ev in w.ask_stream(payload):
+                if "final" in ev:
+                    finished = True
+                    yield _ndjson(_finish_talk(ip, ai_ok, ev["final"]))
+                else:
+                    yield _ndjson(ev)
+        except Exception:
+            yield _ndjson({"error": "engine"})
+        finally:
+            if finished:
+                _pool.put_nowait(w)
+            else:  # interrupted (page closed, timeout ...): the worker is in an unknown state
+                w.kill()
+                if w in _workers:
+                    _workers.remove(w)
+                asyncio.create_task(_add_worker())
+
+    return StreamingResponse(
+        events(), media_type="application/x-ndjson", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+    )
 
 
 @app.get("/api/engine-check")
