@@ -236,7 +236,15 @@ def _stream_call(real_urlopen, url, body, hdrs, timeout, kw, emit):
             piece = ch["message"].get("content")
         if piece:
             parts.append(piece)
-            emit({"d": piece})
+            try:
+                emit({"d": piece})
+            except (OSError, ValueError):
+                # the reader went away (the user pressed Stop): close the model connection so it stops writing
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+                raise
     try:
         resp.close()
     except Exception:
