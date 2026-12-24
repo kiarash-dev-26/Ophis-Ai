@@ -643,7 +643,7 @@ function drawMsgs(){
 function draw(){drawList();drawMsgs()}
 // safe formatting: builds elements only, never inserts reply text as HTML
 function inline(el,text){
-  text.split(/(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\(https?:\/\/[^)\s]+\)|https?:\/\/[^\s)]+|\*[^*\s](?:[^*]*[^*\s])?\*)/).forEach(x=>{
+  text.split(/(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\((?:https?:\/\/[^)\s]+|\/api\/file\/[A-Za-z0-9_-]+)\)|https?:\/\/[^\s)]+|\*[^*\s](?:[^*]*[^*\s])?\*)/).forEach(x=>{
     let m;
     if(x.length>4&&x.startsWith('**')&&x.endsWith('**'))el.append(h('strong',{textContent:x.slice(2,-2)}));
     else if(x.length>2&&x.startsWith('`')&&x.endsWith('`'))el.append(h('code',{textContent:x.slice(1,-1)}));
