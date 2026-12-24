@@ -1,4 +1,5 @@
 import asyncio
+import ophis_files
 import json
 import os
 import re
@@ -373,7 +374,7 @@ async def talk(req: TalkRequest, http_request: Request):
             scope, reset_at = peek_limits(ip, t) or ("minute", t + 60)
             return limit_response(scope, reset_at, t)
     return {
-        "reply": result.get("reply", ""),
+        "reply": _reply_with_files(result, ip),
         "state": result.get("state", ""),
         "used": bool(result.get("used")),
     }
@@ -385,6 +386,21 @@ ALLOWED_MODELS = {"gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.3-astra"}
 def safe_model(name):
     """Only models on this list can be chosen. Anything else falls back to the default."""
     return name if name in ALLOWED_MODELS else ""
+
+
+def _reply_with_files(result, ip):
+    """Turn [[FILE]] blocks in the answer into download links (files stay in memory only)."""
+    text, _n = ophis_files.extract(str(result.get("reply", "")), ip)
+    return text
+
+
+@app.get("/api/file/{fid}")
+async def file_download(fid: str, http_request: Request):
+    f = ophis_files.get(fid, client_ip(http_request))
+    if f is None:
+        return JSONResponse(status_code=404, content={"error": {"message": "File not found or expired."}})
+    headers = {"Content-Disposition": 'attachment; filename="' + f["name"] + '"', "Cache-Control": "no-store"}
+    return Response(content=f["data"], media_type=ophis_files.FORMATS[f["ext"]], headers=headers)
 
 
 def _ndjson(obj):
@@ -400,7 +416,7 @@ def _finish_talk(ip, ai_ok, result):
         else:
             scope, reset_at = peek_limits(ip, t) or ("minute", t + 60)
             return {"limit": {"error": "rate_limited", "scope": scope, "reset_at": int(reset_at)}}
-    return {"final": {"reply": result.get("reply", ""), "state": result.get("state", ""), "used": bool(result.get("used"))}}
+    return {"final": {"reply": _reply_with_files(result, ip), "state": result.get("state", ""), "used": bool(result.get("used"))}}
 
 
 @app.post("/api/talk-stream")

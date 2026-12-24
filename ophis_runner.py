@@ -167,6 +167,11 @@ def _ophis_web_search(payload, url, headers, timeout, real_urlopen):
 ALLOWED_MODELS = {"gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.3-astra"}
 
 
+import ophis_files as _of
+HINT_RE = _of.HINT
+FILE_INSTRUCTION = _of.INSTRUCTION
+
+
 def _stream_call(real_urlopen, url, body, hdrs, timeout, kw, emit):
     """Ask the model for a streamed answer, pass every piece to emit(), and hand the engine
     one complete answer in the normal (non-streamed) shape, so the engine logic is unchanged."""
@@ -238,6 +243,16 @@ def run_turn(req, emit=None):
             if not ai_allowed:
                 raise urllib.error.URLError("rate limited")
             body = data if data is not None else (None if isinstance(r, str) else r.data)
+            if body and not fake:
+                try:
+                    pl = json.loads(body.decode("utf-8") if isinstance(body, bytes) else body)
+                    last = [x for x in pl.get("messages", []) if isinstance(x, dict) and x.get("role") == "user"]
+                    if last and HINT_RE.search(str(last[-1].get("content", ""))):
+                        idx = pl["messages"].index(last[-1])
+                        pl["messages"].insert(idx, {"role": "system", "content": FILE_INSTRUCTION})
+                        body = json.dumps(pl, ensure_ascii=False).encode("utf-8")
+                except Exception:
+                    pass
             if chosen and body:  # the user picked a model: the engine's request gets that name
                 pl = json.loads(body.decode("utf-8") if isinstance(body, bytes) else body)
                 pl["model"] = chosen
