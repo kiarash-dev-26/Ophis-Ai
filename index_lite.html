@@ -452,7 +452,7 @@ aside .item{padding:9px 6px;font-size:15px}
 </head>
 <body>
 <aside id="side">
-  <div class="head"><div class="brand" id="logo1"></div><button type="button" id="glass" aria-label="Search chats and messages"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg></button></div>
+  <div class="head"><div class="brand" id="logo1" role="button" tabindex="0" aria-label="Choose model" style="cursor:pointer"></div><button type="button" id="glass" aria-label="Search chats and messages"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg></button></div>
   <input id="find" hidden type="search" placeholder="Search chats and messages" aria-label="Search chats and messages" dir="auto">
   <div id="nav"></div>
   <div id="list"></div>
@@ -1013,6 +1013,39 @@ const API_KEY='';
 let READY=false,BOT=null,KEY=API_KEY;
 KEY='';try{localStorage.removeItem('ophis_key')}catch(e){}
 $('cfg').onclick=()=>window.accOpen();
+
+// ---- Model picker: tap the Ophis logo ----
+const MODELS=[
+  {id:'',name:'Ophis default',note:'gpt-6-luna'},
+  {id:'gpt-6.1-terra',name:'GPT-6.1 Terra',note:'gpt-6.1-terra'},
+  {id:'gpt-6.2-sol',name:'GPT-6.2 Sol',note:'gpt-6.2-sol'},
+  {id:'gpt-6.3-astra',name:'GPT-6.3 Astra',note:'gpt-6.3-astra'}
+];
+function pickedModel(){try{return localStorage.getItem('ophis_model')||''}catch(e){return ''}}
+function openModelPicker(){
+  if(document.getElementById('modelpick'))return;
+  const ov=document.createElement('div');ov.id='modelpick';ov.setAttribute('role','dialog');
+  ov.style.cssText='position:fixed;inset:0;z-index:9999;background:rgba(20,10,40,.45);display:flex;align-items:flex-end;justify-content:center;padding:16px';
+  const card=document.createElement('div');
+  card.style.cssText='background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:18px;padding:16px;width:min(92vw,380px);box-shadow:0 12px 40px rgba(0,0,0,.3);font:inherit';
+  const h=document.createElement('b');h.style.cssText='display:block;font-size:17px;margin-bottom:8px';h.textContent='Choose a model';card.append(h);
+  const cur=pickedModel();
+  MODELS.forEach(m=>{
+    const b=document.createElement('button');b.type='button';
+    b.style.cssText='display:flex;width:100%;justify-content:space-between;align-items:center;gap:10px;text-align:left;background:transparent;color:var(--ink);border:0;border-radius:12px;padding:12px;font:inherit;cursor:pointer';
+    const l=document.createElement('span');l.innerHTML='<b style="font-weight:600">'+m.name+'</b><br><small style="color:var(--dim)">'+m.note+'</small>';
+    const c=document.createElement('span');c.textContent=(cur===m.id)?'\u2713':'';c.style.cssText='color:var(--eye);font-size:18px';
+    b.append(l,c);
+    b.onclick=()=>{try{if(m.id)localStorage.setItem('ophis_model',m.id);else localStorage.removeItem('ophis_model')}catch(e){}ov.remove();
+      const t=document.createElement('div');t.textContent='Model: '+m.name;
+      t.style.cssText='position:fixed;left:50%;bottom:96px;transform:translateX(-50%);z-index:50;padding:10px 14px;border-radius:14px;font-size:14px;background:#2b2733;color:#fff';
+      document.body.append(t);setTimeout(()=>t.remove(),2500)};
+    card.append(b);
+  });
+  ov.addEventListener('click',e=>{if(e.target===ov)ov.remove()});
+  ov.append(card);document.body.append(ov);
+}
+(()=>{const g=document.getElementById('logo1');if(g){g.addEventListener('click',openModelPicker);g.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' ')openModelPicker()})}})();
 (()=>{
   // The Ophis engine now runs on the server. This small adapter keeps the page's
   // memory (state) in the browser and sends it with every message.
@@ -1028,7 +1061,7 @@ $('cfg').onclick=()=>window.accOpen();
     x.open('POST','/api/talk',false);
     x.setRequestHeader('Content-Type','application/json');
     let extra=null;try{extra=window.OPHIS_EXTRA?JSON.parse(window.OPHIS_EXTRA):null}catch(e){}
-    const body=JSON.stringify({text:String(text).split('/home/pyodide/').join(''),state:STATE,extra});
+    const body=JSON.stringify({text:String(text).split('/home/pyodide/').join(''),state:STATE,extra,model:pickedModel()});
     try{x.send(body)}catch(e){return JSON.stringify({reply:'Could not reach the Ophis server. Please check your connection and try again.',state:STATE})}
     let j=null;try{j=JSON.parse(x.responseText)}catch(e){}
     if(x.status===429)return JSON.stringify({limit:j||{scope:'minute',reset_at:Math.floor(Date.now()/1000)+60},reply:'',state:''});
@@ -1040,7 +1073,7 @@ $('cfg').onclick=()=>window.accOpen();
   }
   async function talkStream(text,onDelta){
     let extra=null;try{extra=window.OPHIS_EXTRA?JSON.parse(window.OPHIS_EXTRA):null}catch(e){}
-    const body=JSON.stringify({text:String(text).split('/home/pyodide/').join(''),state:STATE,extra});
+    const body=JSON.stringify({text:String(text).split('/home/pyodide/').join(''),state:STATE,extra,model:pickedModel()});
     let r,partial='';
     const ctl=new AbortController();if(STOPREQ)ctl.abort();window.OPHIS_STOP=()=>ctl.abort();
     const stopped=()=>({stopped:true,reply:partial,state:STATE});

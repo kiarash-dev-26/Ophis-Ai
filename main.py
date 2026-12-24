@@ -266,6 +266,7 @@ class TalkRequest(BaseModel):
     text: str = Field(min_length=1, max_length=8000)
     state: str = Field(default="", max_length=3_000_000)
     extra: dict | None = None
+    model: str = Field(default="", max_length=40)
 
 
 @app.get("/health")
@@ -362,7 +363,7 @@ async def talk(req: TalkRequest, http_request: Request):
         raise HTTPException(status_code=413, detail="Attachment is too large.")
     ai_ok = peek_limits(ip, now) is None
     result = await run_engine(
-        {"text": req.text, "state": req.state, "extra": req.extra, "ai_allowed": ai_ok}
+        {"text": req.text, "state": req.state, "extra": req.extra, "ai_allowed": ai_ok, "model": safe_model(req.model)}
     )
     if result.get("ai_attempted"):
         t = time.time()
@@ -376,6 +377,14 @@ async def talk(req: TalkRequest, http_request: Request):
         "state": result.get("state", ""),
         "used": bool(result.get("used")),
     }
+
+
+ALLOWED_MODELS = {"gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.3-astra"}
+
+
+def safe_model(name):
+    """Only models on this list can be chosen. Anything else falls back to the default."""
+    return name if name in ALLOWED_MODELS else ""
 
 
 def _ndjson(obj):
@@ -405,7 +414,7 @@ async def talk_stream(req: TalkRequest, http_request: Request):
     if req.extra is not None and len(json.dumps(req.extra)) > 8_000_000:
         raise HTTPException(status_code=413, detail="Attachment is too large.")
     ai_ok = peek_limits(ip, now) is None
-    payload = {"text": req.text, "state": req.state, "extra": req.extra, "ai_allowed": ai_ok, "stream": True}
+    payload = {"text": req.text, "state": req.state, "extra": req.extra, "ai_allowed": ai_ok, "stream": True, "model": safe_model(req.model)}
 
     async def events():
         if not _workers:  # no warm worker yet: no live typing, but the answer still arrives

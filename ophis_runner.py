@@ -81,9 +81,6 @@ def dump_state(state_dir, work):
     return s
 
 
-_LAST_SOURCES = []
-
-
 def _ophis_web_search(payload, url, headers, timeout, real_urlopen):
     if os.environ.get("WEB_SEARCH", "1") == "0":  # quick off switch
         return False
@@ -167,13 +164,11 @@ def _ophis_web_search(payload, url, headers, timeout, real_urlopen):
             data = json.loads(response.read().decode("utf-8"))
 
         sources = []
-        shown = []
         for item in data.get("results", [])[:5]:
             link = str(item.get("url", ""))
             if not link.startswith(("https://", "http://")):
                 continue
 
-            shown.append({"t": str(item.get("title", ""))[:90], "u": link})
             sources.append(
                 f"Title: {item.get('title', '')}\n"
                 f"URL: {link}\n"
@@ -201,11 +196,13 @@ def _ophis_web_search(payload, url, headers, timeout, real_urlopen):
             "content": context
         })
 
-        _LAST_SOURCES[:] = shown
         return True
 
     except Exception:
         return False
+
+
+ALLOWED_MODELS = {"gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.3-astra"}
 
 
 def _stream_call(real_urlopen, url, body, hdrs, timeout, kw, emit):
@@ -242,15 +239,7 @@ def _stream_call(real_urlopen, url, body, hdrs, timeout, kw, emit):
             piece = ch["message"].get("content")
         if piece:
             parts.append(piece)
-            try:
-                emit({"d": piece})
-            except (OSError, ValueError):
-                # the reader went away (the user pressed Stop): close the model connection so it stops writing
-                try:
-                    resp.close()
-                except Exception:
-                    pass
-                raise
+            emit({"d": piece})
     try:
         resp.close()
     except Exception:
@@ -271,17 +260,12 @@ def run_turn(req, emit=None):
     if key:
         os.environ["OPHIS_OPENAI_API_KEY"] = key
 
-    _LAST_SOURCES[:] = []
     flags = {"ai_attempted": False, "used": False}
     extra = req.get("extra") if isinstance(req.get("extra"), dict) else None
-    # Size limits keep attachments from burning the free quota or the server's memory.
-    if extra:
-        imgs = [str(x) for x in (extra.get("images") or [])][:6]
-        extra["images"] = imgs
-        if (len(str(extra.get("image", ""))) > 1_500_000 or sum(len(x) for x in imgs) > 4_000_000
-                or len(str(extra.get("text", ""))) > 60_000):
-            extra = None
     ai_allowed = bool(req.get("ai_allowed", True))
+    chosen = str(req.get("model") or "")
+    if chosen not in ALLOWED_MODELS:
+        chosen = ""
     fake = os.environ.get("OPHIS_TEST_FAKE_AI")  # used only by automated tests
     real_urlopen = urllib.request.urlopen
 
@@ -292,16 +276,17 @@ def run_turn(req, emit=None):
             if not ai_allowed:
                 raise urllib.error.URLError("rate limited")
             body = data if data is not None else (None if isinstance(r, str) else r.data)
+            if chosen and body:  # the user picked a model: the engine's request gets that name
+                pl = json.loads(body.decode("utf-8") if isinstance(body, bytes) else body)
+                pl["model"] = chosen
+                body = json.dumps(pl, ensure_ascii=False).encode("utf-8")
             if extra and body:
                 payload = json.loads(body.decode("utf-8") if isinstance(body, bytes) else body)
                 users = [m for m in payload.get("messages", []) if m.get("role") == "user"]
                 if users:
                     msg = users[-1]
                     text = str(msg.get("content", ""))
-                    if extra.get("images"):
-                        msg["content"] = [{"type": "text", "text": text + "\n\n" + str(extra.get("note", ""))}] + [
-                            {"type": "image_url", "image_url": {"url": u}} for u in extra["images"]]
-                    elif extra.get("image"):
+                    if extra.get("image"):
                         msg["content"] = [{"type": "text", "text": text},
                                           {"type": "image_url", "image_url": {"url": str(extra["image"])}}]
                     else:
@@ -309,9 +294,7 @@ def run_turn(req, emit=None):
                     body = json.dumps(payload).encode("utf-8")
                     flags["used"] = True
             hdrs = {} if isinstance(r, str) else dict(r.header_items())
-            # the body may have changed size (attachment added): let urllib recompute the length
-            hdrs = {k: v for k, v in hdrs.items() if k.lower() != "content-length"}
-            if not fake and body and not extra:
+            if not fake and body:
                 # Web search (Tavily): decided and done once per message, even if the engine retries.
                 try:
                     payload = json.loads(body.decode("utf-8") if isinstance(body, bytes) else body)
@@ -360,9 +343,6 @@ def run_turn(req, emit=None):
         bot = M.Ophis()
         try:
             reply = str(bot.handle(str(req.get("text", ""))))
-            if _LAST_SOURCES and not reply.startswith("Error:"):
-                # the page shows these as small source links under the answer
-                reply += "\n\n[[SRC]]" + json.dumps(_LAST_SOURCES, ensure_ascii=False)
         except Exception as e:
             reply = "Error: " + type(e).__name__ + ": " + str(e)
         state = dump_state(state_dir, work)
