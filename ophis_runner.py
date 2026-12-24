@@ -214,6 +214,15 @@ def _stream_call(real_urlopen, url, body, hdrs, timeout, kw, emit):
     return io.BytesIO(json.dumps({"choices": [{"message": {"role": "assistant", "content": "".join(parts)}}]}).encode("utf-8"))
 
 
+_RECALL = re.compile(r"^\[Relevant recalled context:.*?\]\s+", re.S)
+
+
+def _strip_recall(reply):
+    """The engine sometimes puts its memory-recall note in front of the answer. Remove it so the
+    user only sees the answer itself."""
+    return _RECALL.sub("", str(reply), count=1)
+
+
 def run_turn(req, emit=None):
     t0 = time.time()
     real_stdout = sys.stdout
@@ -320,6 +329,7 @@ def run_turn(req, emit=None):
         bot = M.Ophis()
         try:
             reply = str(bot.handle(str(req.get("text", ""))))
+            reply = _strip_recall(reply)
         except Exception as e:
             reply = "Error: " + type(e).__name__ + ": " + str(e)
         state = dump_state(state_dir, work)

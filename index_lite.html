@@ -317,6 +317,7 @@ body{font-family:system-ui,-apple-system,"Segoe UI",Roboto,"Vazirmatn","Noto San
 .fgrid button{padding:22px 12px;border-radius:18px;background:#fff;font-size:17px;border:1px solid var(--line)}
 aside{background:#fff;padding:18px 18px 12px;gap:4px;width:min(340px,86vw)}
 #logo1 svg{display:none}
+#logo1{position:relative;z-index:2;touch-action:manipulation}
 .brand{font:700 28px system-ui,sans-serif;padding:6px 4px}
 #glass{width:48px;height:48px;background:#fff;border:0;box-shadow:0 2px 12px rgba(30,15,60,.14)}
 #nav{gap:2px;margin-top:14px}
@@ -646,7 +647,7 @@ function inline(el,text){
     let m;
     if(x.length>4&&x.startsWith('**')&&x.endsWith('**'))el.append(h('strong',{textContent:x.slice(2,-2)}));
     else if(x.length>2&&x.startsWith('`')&&x.endsWith('`'))el.append(h('code',{textContent:x.slice(1,-1)}));
-    else if(m=x.match(/^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/))el.append(h('a',{textContent:m[1],href:m[2],target:'_blank',rel:'noopener noreferrer'}));
+    else if(m=x.match(/^\[([^\]]+)\]\((https?:\/\/[^)\s]+|\/api\/file\/[A-Za-z0-9_-]+)\)$/))el.append(h('a',{textContent:m[1],href:m[2],target:'_blank',rel:'noopener noreferrer',dir:'ltr',download:''}));
     else if(/^https?:\/\//.test(x))el.append(h('a',{textContent:x,href:x,target:'_blank',rel:'noopener noreferrer'}));
     else if(x.length>2&&x.startsWith('*')&&x.endsWith('*'))el.append(h('em',{textContent:x.slice(1,-1)}));
     else if(x)el.append(x);
@@ -1022,6 +1023,7 @@ const MODELS=[
   {id:'gpt-6.3-astra',name:'GPT-6.3 Astra',note:'gpt-6.3-astra'}
 ];
 function pickedModel(){try{return localStorage.getItem('ophis_model')||''}catch(e){return ''}}
+function paintModelPill(){const p=document.getElementById('modelpill');if(!p)return;const id=pickedModel();const m=MODELS.find(x=>x.id===id)||MODELS[0];p.textContent=m.name+' \u25be'}
 function openModelPicker(){
   if(document.getElementById('modelpick'))return;
   const ov=document.createElement('div');ov.id='modelpick';ov.setAttribute('role','dialog');
@@ -1036,7 +1038,7 @@ function openModelPicker(){
     const l=document.createElement('span');l.innerHTML='<b style="font-weight:600">'+m.name+'</b><br><small style="color:var(--dim)">'+m.note+'</small>';
     const c=document.createElement('span');c.textContent=(cur===m.id)?'\u2713':'';c.style.cssText='color:var(--eye);font-size:18px';
     b.append(l,c);
-    b.onclick=()=>{try{if(m.id)localStorage.setItem('ophis_model',m.id);else localStorage.removeItem('ophis_model')}catch(e){}ov.remove();
+    b.onclick=()=>{try{if(m.id)localStorage.setItem('ophis_model',m.id);else localStorage.removeItem('ophis_model')}catch(e){}ov.remove();paintModelPill();
       const t=document.createElement('div');t.textContent='Model: '+m.name;
       t.style.cssText='position:fixed;left:50%;bottom:96px;transform:translateX(-50%);z-index:50;padding:10px 14px;border-radius:14px;font-size:14px;background:#2b2733;color:#fff';
       document.body.append(t);setTimeout(()=>t.remove(),2500)};
@@ -1045,7 +1047,9 @@ function openModelPicker(){
   ov.addEventListener('click',e=>{if(e.target===ov)ov.remove()});
   ov.append(card);document.body.append(ov);
 }
-(()=>{const g=document.getElementById('logo1');if(g){g.addEventListener('click',openModelPicker);g.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' ')openModelPicker()})}})();
+document.addEventListener('click',e=>{const t=e.target;if(t&&t.closest&&(t.closest('#logo1')||t.closest('#modelpill'))){e.preventDefault();openModelPicker()}},true);
+document.addEventListener('DOMContentLoaded',paintModelPill);paintModelPill();
+document.addEventListener('keydown',e=>{if((e.key==='Enter'||e.key===' ')&&e.target&&e.target.id==='logo1'){e.preventDefault();openModelPicker()}});
 (()=>{
   // The Ophis engine now runs on the server. This small adapter keeps the page's
   // memory (state) in the browser and sends it with every message.
