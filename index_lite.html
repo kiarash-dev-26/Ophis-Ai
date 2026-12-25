@@ -505,6 +505,7 @@ aside .item{padding:9px 6px;font-size:15px}
   </div>
   <div class="orbwrap"><button type="button" id="orb" aria-label="Tap to interrupt"></button><div id="vstat" aria-live="polite"></div></div>
   <div class="vmbar"><button type="button" id="vmute" aria-label="Mute microphone" aria-pressed="false"><svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button><button type="button" id="vend" aria-label="End voice conversation"><svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
+<form id="vmtext" autocomplete="off" style="display:flex;gap:8px;width:min(92vw,460px);margin:0 auto 14px;align-items:center"><input id="vmin" type="text" dir="auto" placeholder="Type a message instead of speaking…" style="flex:1;min-width:0;padding:12px 14px;border-radius:999px;border:1px solid var(--line);background:var(--bg);color:var(--ink);font:inherit;font-size:16px"><button type="submit" aria-label="Send typed message" style="width:46px;height:46px;border-radius:50%;border:0;background:var(--eye);color:#fff;font-size:20px;cursor:pointer;flex:0 0 auto">↑</button></form>
 </div>
 <div id="lightbox" role="dialog" aria-label="Image preview"><img alt=""></div>
 <div id="shade"></div>
@@ -954,14 +955,16 @@ async function respond(c,um,file,old){
 async function respond0(c,um,file,old){
   draw();busy=true;
   const w=$('wrap'),p=document.createElement('div');p.className='m assistant';p.innerHTML='<span class="spin">'+RING+'</span>';w.append(p);$('msgs').scrollTop=$('msgs').scrollHeight;
-  let m,typer=null;
+  let m,typer=null,SSp=null;
   try{
     if(!READY)throw new Error('The Python engine is not ready yet. Please wait a few seconds.');
     await new Promise(r=>setTimeout(r,60));
     const before=BOT.dump();
     window.OPHIS_EXTRA=file?JSON.stringify(file):'';window.OPHIS_USED=false;
     typer=makeTyper(p);
-    let j;try{j=await BOT.talkStream(um.content,d=>d===null?typer.reset():typer.add(d))}finally{window.OPHIS_EXTRA=''}
+    const wantSpeech=ttsOn()&&(localStorage.getItem('ophis_speak')==='1'||!!VM);
+    if(wantSpeech){stopSpeech();SSp=StreamSpeak()}
+    let j;try{j=await BOT.talkStream(um.content,d=>{if(d===null){typer.reset();if(SSp){SSp.stop();SSp=null}}else{typer.add(d);if(SSp)SSp.push(d)}})}finally{window.OPHIS_EXTRA=''}
     if(j.stopped){
       typer.stop();
       if(!j.reply.trim()){c.msgs.pop();$('in').value=um.content;if(file){ATT=file;showAtt()}fit();busy=false;save();draw();return}  // nothing was written yet: put your message back
@@ -975,7 +978,7 @@ async function respond0(c,um,file,old){
     try{localStorage.setItem('ophis_py_state',j.state)}catch(e){}
     await typer.finish(j.reply);
     LAST={um,before,after:BOT.dump()};
-    m={role:'assistant',content:j.reply};if(sources&&sources.length)m.sources=sources;speakIt(j.reply);
+    m={role:'assistant',content:j.reply};if(sources&&sources.length)m.sources=sources;if(SSp){LASTSS={reply:j.reply,ss:SSp};SSp.end(j.reply);SSp=null}else speakIt(j.reply);
   }catch(e){if(typer)typer.stop();m={role:'assistant',content:'Error: '+e.message,err:true}}
   if(old&&old.length){m.vs=[...old,m.content];m.vi=m.vs.length-1}
   c.msgs.push(m);busy=false;save();draw();
@@ -1050,6 +1053,30 @@ function openModelPicker(){
 document.addEventListener('click',e=>{const t=e.target;if(t&&t.closest&&(t.closest('#logo1')||t.closest('#modelpill'))){e.preventDefault();openModelPicker()}},true);
 document.addEventListener('DOMContentLoaded',paintModelPill);paintModelPill();
 document.addEventListener('keydown',e=>{if((e.key==='Enter'||e.key===' ')&&e.target&&e.target.id==='logo1'){e.preventDefault();openModelPicker()}});
+
+
+// ---- Type inside the voice screen: the answer is still read aloud, but no Whisper is used ----
+document.addEventListener('submit',e=>{
+  const f=e.target;if(!(f&&f.id==='vmtext'))return;
+  e.preventDefault();
+  const inp=document.getElementById('vmin');const text=(inp&&inp.value||'').trim();
+  if(!text||!VM)return;
+  inp.value='';VM.muted=false;
+  const mb=document.getElementById('vmute');if(mb)mb.setAttribute('aria-pressed','false');
+  try{stopSpeech()}catch(x){}
+  vmAsk(text);
+});
+// ---- While typing in voice mode, the microphone is off: no Whisper calls ----
+function vmMicOff(){
+  if(!VM)return;
+  VM.muted=true;clearTimeout(vmRestartTimer);
+  if(VM.rec){try{VM.rec.abort()}catch(x){}VM.rec=null}
+  const mb=document.getElementById('vmute');if(mb)mb.setAttribute('aria-pressed','true');
+  vmStatus('Microphone off while you type');
+}
+document.addEventListener('input',e=>{if(e.target&&e.target.id==='vmin')vmMicOff()});
+document.addEventListener('focusin',e=>{if(e.target&&e.target.id==='vmin')vmMicOff()});
+
 (()=>{
   // The Ophis engine now runs on the server. This small adapter keeps the page's
   // memory (state) in the browser and sends it with every message.
@@ -1135,6 +1162,10 @@ document.addEventListener('keydown',e=>{if((e.key==='Enter'||e.key===' ')&&e.tar
   try{ACC.token=localStorage.getItem('ophis_token')||null;ACC.user=localStorage.getItem('ophis_user')||null}catch(e){}
   let SYNCED={},busy=false,again=false,timer=null,stimer=null;
   const skey=()=>'ophis_synced_'+ACC.user;
+  const ukey=k=>'ophis_'+k+'_'+ACC.user;
+  let UPD={},STUPD=0;
+  const loadUpd=()=>{try{UPD=JSON.parse(localStorage.getItem(ukey('upd'))||'{}')||{};STUPD=Number(localStorage.getItem(ukey('stupd'))||0)}catch(e){UPD={};STUPD=0}};
+  const saveUpd=()=>{try{localStorage.setItem(ukey('upd'),JSON.stringify(UPD))}catch(e){}};
   const loadSynced=()=>{try{SYNCED=JSON.parse(localStorage.getItem(skey())||'{}')||{}}catch(e){SYNCED={}}};
   const saveSynced=()=>{try{localStorage.setItem(skey(),JSON.stringify(SYNCED))}catch(e){}};
   const sigOf=c=>{const l=c.msgs[c.msgs.length-1]||{};return (c.title||'')+'|'+c.msgs.length+'|'+String(l.content||'').length+'|'+(l.role||'')};
@@ -1170,8 +1201,8 @@ document.addEventListener('keydown',e=>{if((e.key==='Enter'||e.key===' ')&&e.tar
       for(const c of S.chats.slice()){
         if(!ACC.token)break;if(!c.msgs.length)continue;
         const sg=sigOf(c);if(SYNCED[c.id]===sg)continue;
-        const r=await api('PUT','/api/chats/'+encodeURIComponent(c.id),{title:c.title||'',data:JSON.stringify({msgs:c.msgs},strip)});
-        if(r.ok)SYNCED[c.id]=sg;
+        const now=Date.now()/1000;const r=await api('PUT','/api/chats/'+encodeURIComponent(c.id),{title:c.title||'',data:JSON.stringify({msgs:c.msgs},strip),updated:now});
+        if(r.ok){SYNCED[c.id]=sg;UPD[c.id]=now;saveUpd()}
         else if(r.status===400||r.status===413){SYNCED[c.id]=sg;note('One chat could not be saved to your account: '+errText(r))}
         else break;
       }
@@ -1181,31 +1212,47 @@ document.addEventListener('keydown',e=>{if((e.key==='Enter'||e.key===' ')&&e.tar
       }
     }finally{saveSynced();busy=false;if(again){again=false;window.accSchedule()}}
   }
-  async function pull(first){
+  // Every device asks the server what changed: new or edited chats, and chats deleted elsewhere.
+  async function pull(){
     const lr=await api('GET','/api/chats');if(!lr.ok)return false;
-    const sids=new Set((lr.j.chats||[]).map(x=>x.id));
-    for(const c of S.chats){if(SYNCED[c.id]&&!sids.has(c.id))delete SYNCED[c.id]}  // server lost it? then upload it again
-    const missing=(lr.j.chats||[]).filter(x=>!S.chats.some(c=>c.id===x.id)&&(first||!SYNCED[x.id]));
-    for(let i=0;i<missing.length;i+=5){
-      await Promise.all(missing.slice(i,i+5).map(async x=>{
+    const dead=new Set(lr.j.deleted||[]);
+    let changed=false;
+    for(const id of dead){ // deleted on another device: remove here too (unless it has unsaved edits here)
+      if(S.chats.some(c=>c.id===id)&&SYNCED[id]!==undefined&&SYNCED[id]===sigOf(S.chats.find(c=>c.id===id)))
+        {S.chats=S.chats.filter(c=>c.id!==id);changed=true}
+      delete SYNCED[id];delete UPD[id];
+    }
+    const todo=(lr.j.chats||[]).filter(x=>!dead.has(x.id)&&(!S.chats.some(c=>c.id===x.id)||(UPD[x.id]!==undefined&&x.updated>UPD[x.id]&&SYNCED[x.id]===sigOf(S.chats.find(c=>c.id===x.id)))));
+    for(let i=0;i<todo.length;i+=5){
+      await Promise.all(todo.slice(i,i+5).map(async x=>{
         const r=await api('GET','/api/chats/'+encodeURIComponent(x.id));if(!r.ok)return;
         let d={};try{d=JSON.parse(r.j.data)}catch(e){}
         const c={id:r.j.id,title:r.j.title||'Chat',msgs:Array.isArray(d.msgs)?d.msgs:[]};
-        S.chats.push(c);SYNCED[c.id]=sigOf(c);
+        const k=S.chats.findIndex(z=>z.id===c.id);
+        if(k>=0)S.chats[k]=c;else S.chats.push(c);
+        SYNCED[c.id]=sigOf(c);UPD[c.id]=x.updated;changed=true;
       }));
     }
-    S.chats.sort((a,b)=>a.id<b.id?1:a.id>b.id?-1:0);
-    if(!S.chats.length)newChat();else{if(!chat())S.cur=S.chats[0].id;save();draw()}
-    saveSynced();
-    const sr=await api('GET','/api/state');
-    if(sr.ok){
-      const remote=sr.j.data,local=BOT.dump();
-      if(remote&&remote!==local){
-        if(!local||confirm('This account already has saved Ophis memory (notes, goals...).\n\nOK = use the account memory on this device (this device\u2019s notes will be replaced).\nCancel = keep this device\u2019s memory and replace the account memory.')){ACC.pulling=true;BOT.restore(remote);ACC.pulling=false}
-        else await pushState();
-      }else if(!remote&&local)await pushState();
-    }
+    if(changed){S.chats.sort((a,b)=>a.id<b.id?1:a.id>b.id?-1:0);if(!chat())S.cur=S.chats.length?S.chats[0].id:null;save();draw()}
+    if(!S.chats.length&&!changed)newChat();
+    saveSynced();saveUpd();
     return true;
+  }
+  // Memory (notes, goals) is kept the same way: the newest copy wins on every device.
+  async function pullState(){
+    const mt=await api('GET','/api/state/meta');if(!mt.ok)return;
+    if((mt.j.updated||0)<=(STUPD||0))return;  // nothing new: the big memory copy is not downloaded
+    const sr=await api('GET','/api/state');if(!sr.ok||!sr.j.data)return;
+    ACC.pulling=true;BOT.restore(sr.j.data);ACC.pulling=false;STUPD=sr.j.updated;try{localStorage.setItem(ukey('stupd'),String(STUPD))}catch(e){}
+  }
+  async function firstSyncState(){
+    const sr=await api('GET','/api/state');
+    if(!sr.ok)return;
+    const remote=sr.j.data,local=BOT.dump();
+    if(remote&&remote!==local){
+      if(!local||confirm('This account already has saved Ophis memory (notes, goals...).\n\nOK = use the account memory on this device (this device\u2019s notes will be replaced).\nCancel = keep this device\u2019s memory and replace the account memory.')){ACC.pulling=true;BOT.restore(remote);ACC.pulling=false;STUPD=sr.j.updated}
+      else await pushState();
+    }else if(!remote&&local)await pushState();
   }
   async function submit(mode,u,p){
     const r=await api('POST','/api/account/'+mode,{username:u,password:p});
@@ -1214,8 +1261,8 @@ document.addEventListener('keydown',e=>{if((e.key==='Enter'||e.key===' ')&&e.tar
     ACC.token=r.j.token;ACC.user=r.j.username;
     try{localStorage.setItem('ophis_token',ACC.token);localStorage.setItem('ophis_user',ACC.user);localStorage.setItem('ophis_owner',ACC.user)}catch(e){}
     if(owner&&owner!==ACC.user){S.chats=[];S.cur=null;ACC.pulling=true;BOT.restore('');ACC.pulling=false;save()}
-    loadSynced();refresh();
-    await pull(true);await push();
+    loadSynced();loadUpd();refresh();
+    await pull();await firstSyncState();await push();
     return {ok:true,msg:'Signed in as '+ACC.user+'.'};
   }
   async function logout(){
@@ -1258,7 +1305,10 @@ document.addEventListener('keydown',e=>{if((e.key==='Enter'||e.key===' ')&&e.tar
   window.accOpen=open;
   window.OphisAccount={submit,logout,pull,push,state:ACC,synced:()=>SYNCED};
   refresh();
-  if(ACC.token){loadSynced();setTimeout(async()=>{if(await pull(false))await push()},400)}
+  if(ACC.token){loadSynced();loadUpd();setTimeout(async()=>{if(await pull())await push();await pullState()},400)}
+  let polling=false;
+  setInterval(async()=>{if(!ACC.token||busy||polling||document.visibilityState!=='visible')return;polling=true;try{if(await pull())await push();await pullState()}finally{polling=false}},1000);
+  document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&ACC.token)setTimeout(async()=>{await pull();await push();await pullState()},200)});
 })();
 
 
@@ -1633,7 +1683,7 @@ function cloudSpeak(clean,done){
   let finished=false;const finish=()=>{if(finished)return;finished=true;TTS.playing=false;if(typeof done==='function')done()};
   const fallback=i=>{if(tok!==TTS.tok)return;const rest=chunks.slice(i).join(' ');if(rest)browserSpeak(rest,finish);else finish()};
   // merge into ~350-char pieces: fewer requests, smoother voice
-  const parts=[];let cur='';for(const c of chunks){if((cur+' '+c).length>350&&cur){parts.push(cur);cur=c}else cur=cur?cur+' '+c:c}if(cur)parts.push(cur);
+  const parts=[];let cur='';for(const c of chunks){const lim=parts.length?350:110;if((cur+' '+c).length>lim&&cur){parts.push(cur);cur=c}else cur=cur?cur+' '+c:c}if(cur)parts.push(cur);
   chunks.length=0;chunks.push(...parts);
   TTS.playing=true;
   let next=ttsFetch(chunks[0],tok);
@@ -1710,7 +1760,7 @@ function WhisperSR(){
           fd.append('file',up,'speech.'+ext);
           fd.append('model',sttGet('model',STT_DEF.model));
           fd.append('response_format','json');
-          const lg=(s.lang||'').split('-')[0];if(lg)fd.append('language',lg);
+          const lg=(localStorage.getItem('ophis_stt_lang')||'');if(lg)fd.append('language',lg);
           const ctl=new AbortController(),tm=setTimeout(()=>ctl.abort(),45000);
           let r;try{r=await fetch('/api/stt?ext='+ext+'&lang='+encodeURIComponent(lg),{method:'POST',signal:ctl.signal,headers:{'Content-Type':'application/octet-stream'},body:up})}finally{clearTimeout(tm)}
           if(!r.ok)throw await httpErr(r);
@@ -1732,7 +1782,7 @@ function WhisperSR(){
         const rms=Math.sqrt(sum/buf.length),now=Date.now();
         if(rms>0.025){heard=true;lastVoice=now}
         if(mr.state!=='recording')return;
-        if((heard&&now-lastVoice>1300)||(!heard&&now-t0>8000&&!manual)||now-t0>60000)mr.stop();
+        if((heard&&now-lastVoice>700)||(!heard&&now-t0>8000&&!manual)||now-t0>60000)mr.stop();
       },100);
     }catch(e){err('audio-capture');end()}
   };
@@ -1983,7 +2033,49 @@ function matchingSpeechVoice(lang){
   const prefix=lang.split('-')[0].toLowerCase();
   return voices.find(v=>(v.lang||'').toLowerCase().startsWith(prefix))||null;
 }
-function speakThen(text,done){speakText(text,done)}
+let LASTSS=null;
+function StreamSpeak(){
+  const S2={buf:'',items:[],blobs:[],tok:++TTS.tok,ended:false,wake:null};
+  S2.finished=new Promise(r=>{S2.resolveFinished=r});
+  const clean=t=>t.replace(/\[Suggestion[\s\S]*/,'').replace(/https?:\/\/\S+/g,'').replace(/[*`#_>]/g,'').trim();
+  const stopped=()=>TTS.tok!==S2.tok;
+  const take=final=>{
+    const re=/[\s\S]*?[.!?؟。！？](?=\s|$)|[^\n]*\n/g;let m,last=0;const out=[];
+    while((m=re.exec(S2.buf))){out.push(m[0]);last=re.lastIndex}
+    S2.buf=S2.buf.slice(last);
+    if(final&&S2.buf.trim()){out.push(S2.buf);S2.buf=''}
+    for(const piece of out){
+      if(piece.indexOf('[Suggestion')>=0){S2.buf='';break}
+      const t=clean(piece);if(!t)continue;
+      S2.items.push(t);
+      S2.blobs.push(ttsFetch(t,S2.tok).catch(()=>null));
+    }
+    if(S2.items.length&&S2.wake){const w=S2.wake;S2.wake=null;w()}
+  };
+  (async()=>{
+    for(let i=0;;i++){
+      while(i>=S2.items.length){if(S2.ended||stopped())break;await new Promise(r=>{S2.wake=r})}
+      if(i>=S2.items.length||stopped())break;
+      const blob=await S2.blobs[i];
+      if(stopped())break;
+      if(!blob){await new Promise(res=>browserSpeak(S2.items[i],res));continue}
+      await new Promise(res=>{const url=URL.createObjectURL(blob);const a=new Audio(url);TTS.audio=a;TTS.playing=true;
+        const end=()=>{try{URL.revokeObjectURL(url)}catch(e){}res()};a.onended=end;a.onerror=end;a.play().catch(end)});
+    }
+    TTS.playing=false;S2.resolveFinished();
+  })();
+  return {
+    finished:S2.finished,
+    push(d){S2.buf+=d;take(false)},
+    end(){S2.ended=true;take(true);if(S2.wake){const w=S2.wake;S2.wake=null;w()}},
+    stop(){S2.ended=true;TTS.tok++;if(S2.wake){const w=S2.wake;S2.wake=null;w()}}
+  };
+}
+function speakThen(text,done){
+  if(LASTSS&&LASTSS.reply===text){const p=LASTSS.ss.finished;LASTSS=null;p.then(()=>{if(typeof done==='function')done()});return}
+  speakText(text,done);
+}
+
 function vmScheduleListen(delay=450){
   if(!VM||VM.muted||VM.stopped)return;
   clearTimeout(vmRestartTimer);

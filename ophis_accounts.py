@@ -103,6 +103,8 @@ class Store:
                 CREATE TABLE IF NOT EXISTS chats(
                     user_id INTEGER NOT NULL, id TEXT NOT NULL, title TEXT NOT NULL, data TEXT NOT NULL,
                     updated REAL NOT NULL, PRIMARY KEY(user_id, id));
+                CREATE TABLE IF NOT EXISTS tombstones(
+                    user_id INTEGER NOT NULL, id TEXT NOT NULL, deleted REAL NOT NULL, PRIMARY KEY(user_id, id));
                 CREATE TABLE IF NOT EXISTS state(
                     user_id INTEGER PRIMARY KEY, data TEXT NOT NULL, updated REAL NOT NULL);
                 """
@@ -203,6 +205,7 @@ class Store:
         used = c.execute("SELECT COALESCE(SUM(length(data)),0) FROM chats WHERE user_id=?", (uid,)).fetchone()[0]
         if used - (old["n"] if old else 0) + len(data) > self.max_user_bytes:
             raise StoreError("quota", "Your saved chats take too much space. Please delete some.")
+        c.execute("DELETE FROM tombstones WHERE user_id=? AND id=?", (uid, chat_id))  # re-created: no longer deleted
         c.execute(
             "INSERT INTO chats(user_id,id,title,data,updated) VALUES(?,?,?,?,?) "
             "ON CONFLICT(user_id,id) DO UPDATE SET title=excluded.title, data=excluded.data, updated=excluded.updated",
@@ -270,8 +273,16 @@ class Store:
         return dict(r) if r else None
 
     def delete_chat(self, uid, chat_id):
+        """Deletes the chat and remembers that it was deleted, so every other device removes it too."""
         with self._lock, self._conn() as c:
-            return c.execute("DELETE FROM chats WHERE user_id=? AND id=?", (uid, chat_id)).rowcount > 0
+            existed = c.execute("DELETE FROM chats WHERE user_id=? AND id=?", (uid, chat_id)).rowcount > 0
+            c.execute("INSERT OR REPLACE INTO tombstones(user_id,id,deleted) VALUES(?,?,?)", (uid, chat_id, time.time()))
+            c.execute("DELETE FROM tombstones WHERE deleted < ?", (time.time() - 90 * 86400,))
+            return existed
+
+    def list_tombstones(self, uid):
+        with self._conn() as c:
+            return [r["id"] for r in c.execute("SELECT id FROM tombstones WHERE user_id=?", (uid,))]
 
     # ---- Ophis memory (notes, goals ...) per account ----
     def put_state(self, uid, data):

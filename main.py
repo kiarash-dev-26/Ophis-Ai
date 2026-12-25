@@ -737,6 +737,34 @@ async def _image_job(job_id, payload):
         job["err"], job["status"] = "Image service did not answer (" + type(exc).__name__ + ").", "error"
 
 
+IMAGE_MONTH_CAP = int(os.getenv("IMAGE_MONTH_CAP", "300"))  # images for the whole site per calendar month
+_month_lock = __import__("threading").Lock()
+
+
+def _month_images_allowed():
+    """Counts images per month in a small file on the data disk, so the count survives restarts."""
+    import json as _j
+    month = time.strftime("%Y-%m", time.gmtime())
+    path = os.path.join(DATA_DIR, "image_usage.json")
+    with _month_lock:
+        try:
+            with open(path, encoding="utf-8") as f:
+                d = _j.load(f)
+        except (OSError, ValueError):
+            d = {}
+        if d.get("month") != month:
+            d = {"month": month, "images": 0}
+        if d["images"] >= IMAGE_MONTH_CAP:
+            return False
+        d["images"] += 1
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                _j.dump(d, f)
+        except OSError:
+            pass  # if the disk is unavailable, do not block the site
+        return True
+
+
 @app.post("/api/image")
 async def image(req: ImageRequest, http_request: Request):
     """Starts making an image and answers at once with a job id (poll /api/image/<id>)."""
@@ -755,6 +783,8 @@ async def image(req: ImageRequest, http_request: Request):
     blocked = media_gate("image", http_request)
     if blocked:
         return blocked
+    if not _month_images_allowed():
+        return JSONResponse(status_code=429, content={"error": "monthly_limit", "scope": "month", "retry_after": 3600, "reset_at": int(time.time()) + 3600})
     job_id = secrets.token_urlsafe(12)
     _jobs[job_id] = {"ip": ip, "t": now, "status": "pending", "body": None, "err": None, "task": None}
     payload = {"model": IMAGE_MODEL, "prompt": req.prompt, "n": 1, "size": req.size, "quality": req.quality, "output_format": "png"}
@@ -915,7 +945,7 @@ async def me(http_request: Request):
 @app.get("/api/chats")
 async def chats_list(http_request: Request):
     uid, _ = await auth_user(http_request)
-    return {"chats": await db(store().list_chats, uid)}
+    return {"chats": await db(store().list_chats, uid), "deleted": await db(store().list_tombstones, uid)}
 
 
 @app.get("/api/chats/{chat_id}")
@@ -944,6 +974,13 @@ async def chats_delete(chat_id: str, http_request: Request):
 async def chats_import(req: ChatImport, http_request: Request):
     uid, _ = await auth_user(http_request)
     return {"imported": await db(store().import_chats, uid, req.chats)}
+
+
+@app.get("/api/state/meta")
+async def state_meta(http_request: Request):
+    uid, _ = await auth_user(http_request)
+    row = await db(store().get_state, uid)
+    return {"updated": row["updated"] if row else 0}
 
 
 @app.get("/api/state")
