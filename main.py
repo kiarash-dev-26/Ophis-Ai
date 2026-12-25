@@ -1,7 +1,10 @@
 import asyncio
 import hmac
 
-import ophis_backup
+try:  # optional: the backup helper. The site must start even when this file is missing.
+    import ophis_backup
+except ImportError:
+    ophis_backup = None
 import ophis_files
 import json
 import os
@@ -41,10 +44,11 @@ CORS_ORIGINS = [
 async def lifespan(_app):
     # Warm the engine in the background so the server itself starts immediately.
     task = asyncio.create_task(start_pool())
-    backup_task = asyncio.create_task(ophis_backup.backup_loop(os.path.join(DATA_DIR, "ophis.db")))
+    backup_task = asyncio.create_task(ophis_backup.backup_loop(os.path.join(DATA_DIR, "ophis.db"))) if ophis_backup else None
     yield
     task.cancel()
-    backup_task.cancel()
+    if backup_task:
+        backup_task.cancel()
     await stop_pool()
 
 
@@ -429,14 +433,14 @@ def _admin_ok(http_request):
 
 @app.get("/api/admin/backup-status")
 async def backup_status(http_request: Request):
-    if not _admin_ok(http_request):
+    if not _admin_ok(http_request) or ophis_backup is None:
         raise HTTPException(status_code=404, detail="Not found")
     return ophis_backup.status
 
 
 @app.post("/api/admin/backup-now")
 async def backup_now(http_request: Request):
-    if not _admin_ok(http_request):
+    if not _admin_ok(http_request) or ophis_backup is None:
         raise HTTPException(status_code=404, detail="Not found")
     return await asyncio.to_thread(ophis_backup.run_backup, os.path.join(DATA_DIR, "ophis.db"))
 
