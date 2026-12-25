@@ -18,7 +18,7 @@ import threading
 import time
 from contextlib import contextmanager
 
-USERNAME_RE = re.compile(r"[A-Za-z0-9_.-]{3,32}")
+EMAIL_RE = re.compile(r"[a-z0-9._%+-]{1,64}@[a-z0-9-]{1,63}(\.[a-z0-9-]{1,63})+")  # the account id is the email, in lower case
 CHAT_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 SESSION_DAYS = 60
 MAX_SESSIONS_PER_USER = 10
@@ -128,8 +128,9 @@ class Store:
 
     # ---- accounts ----
     def create_user(self, username, password):
-        if not USERNAME_RE.fullmatch(username or ""):
-            raise StoreError("invalid", "Username must be 3-32 letters, digits, dots, dashes or underscores.")
+        username = (username or "").strip().lower()
+        if len(username) > 254 or not EMAIL_RE.fullmatch(username):
+            raise StoreError("invalid", "Please enter a valid email address.")
         if not (8 <= len(password or "") <= 128):
             raise StoreError("invalid", "Password must be 8 to 128 characters.")
         self._check_space()

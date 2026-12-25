@@ -1,4 +1,7 @@
 import asyncio
+import hmac
+
+import ophis_backup
 import ophis_files
 import json
 import os
@@ -38,8 +41,10 @@ CORS_ORIGINS = [
 async def lifespan(_app):
     # Warm the engine in the background so the server itself starts immediately.
     task = asyncio.create_task(start_pool())
+    backup_task = asyncio.create_task(ophis_backup.backup_loop(os.path.join(DATA_DIR, "ophis.db")))
     yield
     task.cancel()
+    backup_task.cancel()
     await stop_pool()
 
 
@@ -414,6 +419,26 @@ async def recall_for(http_request, text):
         return [{"title": r["title"], "snippet": r["snippet"]} for r in rows if r["hits"] >= 1][:3]
     except Exception:
         return []
+
+
+def _admin_ok(http_request):
+    want = os.getenv("ADMIN_TOKEN", "")
+    got = http_request.headers.get("x-admin-token", "")
+    return bool(want) and len(want) >= 24 and hmac.compare_digest(got.encode(), want.encode())
+
+
+@app.get("/api/admin/backup-status")
+async def backup_status(http_request: Request):
+    if not _admin_ok(http_request):
+        raise HTTPException(status_code=404, detail="Not found")
+    return ophis_backup.status
+
+
+@app.post("/api/admin/backup-now")
+async def backup_now(http_request: Request):
+    if not _admin_ok(http_request):
+        raise HTTPException(status_code=404, detail="Not found")
+    return await asyncio.to_thread(ophis_backup.run_backup, os.path.join(DATA_DIR, "ophis.db"))
 
 
 def _reply_with_files(result, ip):
@@ -825,7 +850,7 @@ async def auth_user(http_request):
 
 
 class AccountRequest(BaseModel):
-    username: str = Field(max_length=64)
+    username: str = Field(max_length=254)  # the email address
     password: str = Field(max_length=200)
 
 
@@ -865,7 +890,7 @@ async def login(req: AccountRequest, http_request: Request):
     if uid is None:
         _fail_win.add("ip:" + ip, now)
         _fail_win.add(ukey, now)
-        raise HTTPException(status_code=401, detail="Wrong username or password.")
+        raise HTTPException(status_code=401, detail="Wrong email or password.")
     token = await db(store().new_session, uid)
     user = await db(store().user_for_token, token)
     return {"token": token, "username": user[1]}

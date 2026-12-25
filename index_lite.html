@@ -1240,11 +1240,11 @@ document.addEventListener('keydown',e=>{if((e.key==='Enter'||e.key===' ')&&e.tar
     }else{
       const inp=(ph,type,ac)=>{const i=el('input','width:100%;padding:12px;border:1px solid var(--line);border-radius:12px;background:var(--bg);color:var(--ink);font:inherit;margin-top:10px;box-sizing:border-box');i.placeholder=ph;i.type=type;i.setAttribute('autocomplete',ac);i.setAttribute('autocapitalize','none');i.setAttribute('spellcheck','false');return i};
       card.append(el('b','font-size:18px;display:block','Log in or create an account'));
-      const u=inp('Username','text','username'),p=inp('Password (8+ characters)','password','current-password');
+      const u=inp('Email address','email','email'),p=inp('Password (8+ characters)','password','current-password');
       const msg=el('p','min-height:20px;margin:10px 0 0;color:var(--err);font-size:14px');msg.setAttribute('aria-live','polite');
       card.append(u,p,msg);
       const row=el('div','display:flex;gap:10px;margin-top:8px'),li=btn('Log in',true),su=btn('Create account',false);row.append(li,su);card.append(row);
-      card.append(el('p','margin:12px 0 0;color:var(--dim);font-size:12.5px;line-height:1.5','No email needed. If you forget your password it cannot be recovered. Images are not saved to your account.'));
+      card.append(el('p','margin:12px 0 0;color:var(--dim);font-size:12.5px;line-height:1.5','Use your email address. If you forget your password it cannot be recovered yet. Images are not saved to your account.'));
       const cl=btn('Close',false);cl.style.cssText+=';width:100%;margin-top:10px';cl.onclick=close;card.append(cl);
       const go=async mode=>{li.disabled=su.disabled=true;msg.style.color='var(--dim)';msg.textContent='Please wait...';
         const r=await submit(mode,u.value.trim(),p.value);li.disabled=su.disabled=false;
