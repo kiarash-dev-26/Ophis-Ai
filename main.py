@@ -364,7 +364,8 @@ async def talk(req: TalkRequest, http_request: Request):
         raise HTTPException(status_code=413, detail="Attachment is too large.")
     ai_ok = peek_limits(ip, now) is None
     result = await run_engine(
-        {"text": req.text, "state": req.state, "extra": req.extra, "ai_allowed": ai_ok, "model": safe_model(req.model)}
+        {"text": req.text, "state": req.state, "extra": req.extra, "ai_allowed": ai_ok, "model": safe_model(req.model),
+         "recall": await recall_for(http_request, req.text)}
     )
     if result.get("ai_attempted"):
         t = time.time()
@@ -386,6 +387,33 @@ ALLOWED_MODELS = {"gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.3-astra"}
 def safe_model(name):
     """Only models on this list can be chosen. Anything else falls back to the default."""
     return name if name in ALLOWED_MODELS else ""
+
+
+RECALL_WORDS = re.compile(r"قبلا|قبلاً|قبلی|گفتیم|گفته بودم|یادت|یادته|یادمه|پیش|قبل|before|earlier|previous|remember|last time|we discussed|以前|前に|覚えて|この前", re.I)
+STOP = {"the", "and", "what", "that", "this", "with", "from", "have", "your", "about", "چی", "این", "اون", "آن", "است", "هست", "برای", "که", "با", "در", "من", "تو", "می", "یه", "یک", "را", "و"}
+
+
+async def recall_for(http_request, text):
+    """For a logged-in account only: find earlier chats that match the new message."""
+    token = bearer(http_request)
+    if not token or len(text or "") < 8:
+        return []
+    try:
+        user = await db(store().user_for_token, token)
+        if not user:
+            return []
+        words = [w for w in re.findall(r"[\w\u0600-\u06FF\u3040-\u30ff]{3,}", text.lower()) if w not in STOP]
+        if not words:
+            return []
+        explicit = bool(RECALL_WORDS.search(text))
+        rows = await db(store().recall, user[0], words)
+        if not rows:
+            return []
+        if not explicit and rows[0]["hits"] < 2:  # only when several words match, or the user refers back
+            return []
+        return [{"title": r["title"], "snippet": r["snippet"]} for r in rows if r["hits"] >= 1][:3]
+    except Exception:
+        return []
 
 
 def _reply_with_files(result, ip):
@@ -430,7 +458,8 @@ async def talk_stream(req: TalkRequest, http_request: Request):
     if req.extra is not None and len(json.dumps(req.extra)) > 8_000_000:
         raise HTTPException(status_code=413, detail="Attachment is too large.")
     ai_ok = peek_limits(ip, now) is None
-    payload = {"text": req.text, "state": req.state, "extra": req.extra, "ai_allowed": ai_ok, "stream": True, "model": safe_model(req.model)}
+    payload = {"text": req.text, "state": req.state, "extra": req.extra, "ai_allowed": ai_ok, "stream": True, "model": safe_model(req.model),
+               "recall": await recall_for(http_request, req.text)}
 
     async def events():
         if not _workers:  # no warm worker yet: no live typing, but the answer still arrives

@@ -1081,7 +1081,8 @@ document.addEventListener('keydown',e=>{if((e.key==='Enter'||e.key===' ')&&e.tar
     let r,partial='';
     const ctl=new AbortController();if(STOPREQ)ctl.abort();window.OPHIS_STOP=()=>ctl.abort();
     const stopped=()=>({stopped:true,reply:partial,state:STATE});
-    try{r=await fetch('/api/talk-stream',{method:'POST',headers:{'Content-Type':'application/json'},body,signal:ctl.signal})}catch(e){if(ctl.signal.aborted)return stopped();return JSON.parse(talk(text))}
+    let tk=null;try{tk=localStorage.getItem('ophis_token')}catch(e){}const hd={'Content-Type':'application/json'};if(tk)hd.Authorization='Bearer '+tk;
+    try{r=await fetch('/api/talk-stream',{method:'POST',headers:hd,body,signal:ctl.signal})}catch(e){if(ctl.signal.aborted)return stopped();return JSON.parse(talk(text))}
     if(r.status===429){let j=null;try{j=await r.json()}catch(e){}return {limit:j||{scope:'minute',reset_at:Math.floor(Date.now()/1000)+60},reply:'',state:''}}
     if(!r.ok||!r.body)return JSON.parse(talk(text));  // an older server: use the normal route
     const reader=r.body.getReader(),dec=new TextDecoder();let buf='',fin=null;

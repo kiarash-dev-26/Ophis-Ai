@@ -6,6 +6,7 @@ a SHA-256 hash, so a copy of the database cannot be used to log in.
 """
 import base64
 import hashlib
+import json
 import hmac
 import os
 import re
@@ -233,6 +234,30 @@ class Store:
                 upd = float(upd) if isinstance(upd, (int, float)) else time.time()
                 n += 1 if self._upsert_chat(c, uid, str(ch["id"]), ch["title"], ch["data"], upd, keep_newer=True) else 0
         return n
+
+    def recall(self, uid, words, limit=3):
+        """Past chats of this account that contain the words. Returns the best matches with a short excerpt."""
+        words = [w.lower() for w in dict.fromkeys(words) if w][:6]
+        if not words:
+            return []
+        score = " + ".join("(instr(lower(data), ?)>0)" for _ in words)
+        sql = (f"SELECT id, title, updated, ({score}) AS hits FROM chats "
+               f"WHERE user_id=? AND ({score})>0 ORDER BY hits DESC, updated DESC LIMIT ?")
+        with self._conn() as c:
+            rows = c.execute(sql, words + [uid] + words + [limit]).fetchall()
+            out = []
+            for r in rows:
+                data = c.execute("SELECT data FROM chats WHERE user_id=? AND id=?", (uid, r["id"])).fetchone()["data"]
+                try:
+                    msgs = json.loads(data).get("msgs", [])
+                except (ValueError, AttributeError):
+                    msgs = []
+                text = "\n".join(f"{m.get('role', '')}: {m.get('content', '')}" for m in msgs if isinstance(m, dict) and isinstance(m.get("content"), str))
+                low = text.lower()
+                pos = min([low.find(w) for w in words if low.find(w) >= 0] or [0])
+                snippet = text[max(0, pos - 200): pos + 400]
+                out.append({"id": r["id"], "title": r["title"], "updated": r["updated"], "hits": r["hits"], "snippet": snippet})
+        return out
 
     def list_chats(self, uid):
         with self._conn() as c:
