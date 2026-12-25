@@ -416,11 +416,13 @@ async def recall_for(http_request, text):
             return []
         explicit = bool(RECALL_WORDS.search(text))
         rows = await db(store().recall, user[0], words)
+        if not rows and explicit:  # the user refers back but no word matched: give the latest chats
+            rows = await db(store().recent_excerpts, user[0], 3)
         if not rows:
             return []
         if not explicit and rows[0]["hits"] < 2:  # only when several words match, or the user refers back
             return []
-        return [{"title": r["title"], "snippet": r["snippet"]} for r in rows if r["hits"] >= 1][:3]
+        return [{"title": r["title"], "snippet": r["snippet"]} for r in rows if r["hits"] >= 1 or explicit][:3]
     except Exception:
         return []
 

@@ -263,6 +263,20 @@ class Store:
                 out.append({"id": r["id"], "title": r["title"], "updated": r["updated"], "hits": r["hits"], "snippet": snippet})
         return out
 
+    def recent_excerpts(self, uid, limit=3):
+        """The latest chats of this account, with the start of each conversation (for 'what did we talk about before?')."""
+        with self._conn() as c:
+            rows = c.execute("SELECT id, title, updated, data FROM chats WHERE user_id=? ORDER BY updated DESC LIMIT ?", (uid, limit)).fetchall()
+        out = []
+        for r in rows:
+            try:
+                msgs = json.loads(r["data"]).get("msgs", [])
+            except (ValueError, AttributeError):
+                msgs = []
+            text = "\n".join(f"{m.get('role', '')}: {m.get('content', '')}" for m in msgs if isinstance(m, dict) and isinstance(m.get("content"), str))
+            out.append({"id": r["id"], "title": r["title"], "updated": r["updated"], "hits": 0, "snippet": text[:700]})
+        return out
+
     def list_chats(self, uid):
         with self._conn() as c:
             return [dict(r) for r in c.execute("SELECT id,title,updated FROM chats WHERE user_id=? ORDER BY updated DESC", (uid,))]
