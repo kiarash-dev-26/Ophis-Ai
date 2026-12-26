@@ -110,6 +110,8 @@ class Store:
                     due REAL NOT NULL, delivered INTEGER NOT NULL DEFAULT 0);
                 CREATE TABLE IF NOT EXISTS memory(
                     user_id INTEGER PRIMARY KEY, data TEXT NOT NULL, updated REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS kv(
+                    user_id INTEGER NOT NULL, k TEXT NOT NULL, data TEXT NOT NULL, updated REAL NOT NULL, PRIMARY KEY(user_id, k));
                 CREATE TABLE IF NOT EXISTS profile(
                     user_id INTEGER PRIMARY KEY, data TEXT NOT NULL, updated REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS tombstones(
@@ -298,6 +300,18 @@ class Store:
             for table in ("sessions", "chats", "tombstones", "state", "profile"):
                 c.execute(f"DELETE FROM {table} WHERE user_id=?", (uid,))
             c.execute("DELETE FROM users WHERE id=?", (uid,))
+
+    def get_kv(self, uid, key):
+        with self._conn() as c:
+            r = c.execute("SELECT data, updated FROM kv WHERE user_id=? AND k=?", (uid, key)).fetchone()
+        return {"data": r["data"], "updated": r["updated"]} if r else {"data": "", "updated": 0}
+
+    def put_kv(self, uid, key, data, updated=None):
+        if not isinstance(data, str) or len(data) > 60000:
+            raise StoreError("invalid", "This data is too large.")
+        with self._lock, self._conn() as c:
+            c.execute("INSERT INTO kv(user_id,k,data,updated) VALUES(?,?,?,?) ON CONFLICT(user_id,k) DO UPDATE SET data=excluded.data, updated=excluded.updated WHERE excluded.updated >= kv.updated",
+                      (uid, key, data, updated or time.time()))
 
     def get_profile(self, uid):
         with self._conn() as c:

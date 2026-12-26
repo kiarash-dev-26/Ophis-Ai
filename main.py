@@ -373,6 +373,8 @@ async def talk(req: TalkRequest, http_request: Request):
     if req.extra is not None and len(json.dumps(req.extra)) > 8_000_000:
         raise HTTPException(status_code=413, detail="Attachment is too large.")
     ai_ok = peek_limits(ip, now) is None
+    if ai_ok and not chat_budget_ok():
+        return JSONResponse(status_code=503, content={"detail": "Ophis has reached its daily capacity. Please try again tomorrow."})
     result = await run_engine(
         {"text": req.text, "state": req.state, "extra": req.extra, "ai_allowed": ai_ok, "model": safe_model(req.model),
          "recall": await recall_for(http_request, req.text), "instructions": ((req.instructions or "")[:1500] + "\nAbout the user: " + (await profile_for(http_request)))[:3000]}
@@ -469,6 +471,8 @@ async def talk_stream(req: TalkRequest, http_request: Request):
     if req.extra is not None and len(json.dumps(req.extra)) > 8_000_000:
         raise HTTPException(status_code=413, detail="Attachment is too large.")
     ai_ok = peek_limits(ip, now) is None
+    if ai_ok and not chat_budget_ok():
+        return JSONResponse(status_code=503, content={"detail": "Ophis has reached its daily capacity. Please try again tomorrow."})
     payload = {"text": req.text, "state": req.state, "extra": req.extra, "ai_allowed": ai_ok, "stream": True, "model": safe_model(req.model),
                "recall": await recall_for(http_request, req.text), "instructions": ((req.instructions or "")[:1500] + "\nAbout the user: " + (await profile_for(http_request)))[:3000]}
 
@@ -1121,6 +1125,56 @@ async def memory_summarize(http_request: Request):
         return upstream_error(r)
     await db(store().put_memory, uid, text)
     return {"memory": text}
+
+
+class KvPut(BaseModel):
+    data: str = Field(max_length=60000)
+    updated: float | None = None
+
+
+@app.get("/api/kv/{key}")
+async def kv_get(key: str, http_request: Request):
+    if key not in ("projects",):
+        raise HTTPException(status_code=404, detail="Not found.")
+    uid, _ = await auth_user(http_request)
+    return await db(store().get_kv, uid, key)
+
+
+@app.put("/api/kv/{key}")
+async def kv_put(key: str, req: KvPut, http_request: Request):
+    if key not in ("projects",):
+        raise HTTPException(status_code=404, detail="Not found.")
+    uid, _ = await auth_user(http_request)
+    await db(store().put_kv, uid, key, req.data, req.updated)
+    return {"ok": True}
+
+
+CHAT_DAY_CAP = int(os.getenv("CHAT_DAY_CAP", "2000"))  # model answers per day for the whole site
+_day_lock = __import__("threading").Lock()
+
+
+def chat_budget_ok():
+    """A site-wide daily cap on answers, so one busy day cannot run up the GapGPT bill. Kept on the data disk."""
+    import json as _j
+    day = time.strftime("%Y-%m-%d", time.gmtime())
+    path = os.path.join(DATA_DIR, "chat_usage.json")
+    with _day_lock:
+        try:
+            with open(path, encoding="utf-8") as f:
+                d = _j.load(f)
+        except (OSError, ValueError):
+            d = {}
+        if d.get("day") != day:
+            d = {"day": day, "answers": 0}
+        if d["answers"] >= CHAT_DAY_CAP:
+            return False
+        d["answers"] += 1
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                _j.dump(d, f)
+        except OSError:
+            pass
+        return True
 
 
 @app.get("/api/account/me")
