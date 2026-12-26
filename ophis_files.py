@@ -5,6 +5,7 @@ written to the data disk. Supported: documents (docx, pdf, xlsx, pptx), text and
 and source code (py, js, ts, jsx, tsx, css, sh, sql, java, cpp, c, go, rs, php, rb, ...).
 """
 import csv
+import os
 import io
 import json
 import re
@@ -127,18 +128,61 @@ def _pptx(text):
     return out.getvalue()
 
 
+FONT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts", "DejaVuSans.ttf")
+_FONT_OK = None
+
+
+def _register_font():
+    """Registers a font that has Persian letters. Returns its name, or None if the file is missing."""
+    global _FONT_OK
+    if _FONT_OK is None:
+        try:
+            from reportlab.pdfbase import pdfmetrics
+            from reportlab.pdfbase.ttfonts import TTFont
+            if os.path.isfile(FONT_FILE):
+                pdfmetrics.registerFont(TTFont("OphisSans", FONT_FILE))
+                _FONT_OK = "OphisSans"
+            else:
+                _FONT_OK = ""
+        except Exception:
+            _FONT_OK = ""
+    return _FONT_OK or None
+
+
+def _shape(line):
+    """Joins Persian letters correctly and puts right-to-left text in the right order (if the helper libraries exist)."""
+    try:
+        import arabic_reshaper
+        from bidi.algorithm import get_display
+    except ImportError:
+        return line
+    return get_display(arabic_reshaper.reshape(line))
+
+
 def _pdf(text):
+    import os as _os
     from reportlab.lib.pagesizes import A4
-    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.lib.enums import TA_RIGHT, TA_LEFT
     from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
     from xml.sax.saxutils import escape
     out = io.BytesIO()
-    st = getSampleStyleSheet()
+    font = _register_font()
+    base = getSampleStyleSheet()
+    body = ParagraphStyle("body", parent=base["BodyText"], fontName=font or "Helvetica", fontSize=11, leading=16)
+    head = ParagraphStyle("head", parent=base["Heading1"], fontName=font or "Helvetica-Bold")
     flow = []
     for ln in text.splitlines():
-        flow.append(Paragraph(escape(ln) or "&nbsp;", st["Heading1"] if ln.startswith("# ") else st["BodyText"]))
+        is_head = ln.startswith("# ")
+        content = ln[2:] if is_head else ln
+        rtl = bool(re.search(r"[\u0600-\u06FF]", content))
+        shown = _shape(content) if font else content
+        style = head if is_head else body
+        if rtl:
+            style = ParagraphStyle("rtl", parent=style, alignment=TA_RIGHT)
+        flow.append(Paragraph(escape(shown) or "&nbsp;", style))
         flow.append(Spacer(1, 4))
-    SimpleDocTemplate(out, pagesize=A4).build(flow or [Paragraph("&nbsp;", st["BodyText"])])
+    SimpleDocTemplate(out, pagesize=A4).build(flow or [Paragraph("&nbsp;", body)])
     return out.getvalue()
 
 

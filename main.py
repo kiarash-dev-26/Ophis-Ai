@@ -277,6 +277,7 @@ class TalkRequest(BaseModel):
     state: str = Field(default="", max_length=3_000_000)
     extra: dict | None = None
     model: str = Field(default="", max_length=40)
+    instructions: str = Field(default="", max_length=1500)
 
 
 @app.get("/health")
@@ -374,7 +375,7 @@ async def talk(req: TalkRequest, http_request: Request):
     ai_ok = peek_limits(ip, now) is None
     result = await run_engine(
         {"text": req.text, "state": req.state, "extra": req.extra, "ai_allowed": ai_ok, "model": safe_model(req.model),
-         "recall": await recall_for(http_request, req.text)}
+         "recall": await recall_for(http_request, req.text), "instructions": (req.instructions or "")[:1500]}
     )
     if result.get("ai_attempted"):
         t = time.time()
@@ -398,53 +399,32 @@ def safe_model(name):
     return name if name in ALLOWED_MODELS else ""
 
 
-RECALL_WORDS = re.compile(r"قبلا|قبلاً|قبلی|گفتیم|گفته بودم|یادت|یادته|یادمه|پیش|قبل|before|earlier|previous|remember|last time|we discussed|以前|前に|覚えて|この前", re.I)
+RECALL_WORDS = re.compile(r"قبل|قبلاً|قبلا|قبلی|پیش(?:تر)?|گذشته|دفعه|آخرین بار|یادت|یادته|یادم|یادمه|یادتونه|یادتان|گفت(?:ی|یم|یید|ین|م|ه|ه‌ام|ه‌ای|ه بودی|ه بودم|ه بودیم|ه بودید|ه بودند|ند)|گفتگوی? قبلی|گفت‌وگوی قبلی|چت قبلی|درباره‌ی? (?:چی|چه|چیزی)|چی گفتیم|چی شد|before|earlier|previous|last time|remember|you said|i said|we talked|we discussed|did i tell|i told you|last conversation|past chat|以前|前に|前回|この前|さっき|覚えて|話した|言った", re.I)
 STOP = {"the", "and", "what", "that", "this", "with", "from", "have", "your", "about", "چی", "این", "اون", "آن", "است", "هست", "برای", "که", "با", "در", "من", "تو", "می", "یه", "یک", "را", "و"}
 
 
 async def recall_for(http_request, text):
-    """For a logged-in account only: find earlier chats that match the new message."""
+    """For a logged-in account only: when the message points back to earlier chats (any wording in
+    RECALL_WORDS), give the model the chats that match its words first, then the latest chats."""
     token = bearer(http_request)
-    if not token or len(text or "") < 8:
+    if not token or len(text or "") < 4:
         return []
     try:
         user = await db(store().user_for_token, token)
         if not user:
             return []
-        words = [w for w in re.findall(r"[\w\u0600-\u06FF\u3040-\u30ff]{3,}", text.lower()) if w not in STOP]
-        if not words:
-            return []
         explicit = bool(RECALL_WORDS.search(text))
-        rows = await db(store().recall, user[0], words)
-        if not rows and explicit:  # the user refers back but no word matched: give the latest chats
-            rows = await db(store().recent_excerpts, user[0], 3)
-        if not rows:
-            return []
-        if not explicit and rows[0]["hits"] < 2:  # only when several words match, or the user refers back
-            return []
-        return [{"title": r["title"], "snippet": r["snippet"]} for r in rows if r["hits"] >= 1 or explicit][:3]
+        words = [w for w in re.findall(r"[\w\u0600-\u06FF\u3040-\u30ff]{3,}", text.lower()) if w not in STOP]
+        matched = await db(store().recall, user[0], words) if words else []
+        if not explicit:
+            # no pointer to the past: only a strong keyword match (2+ words) brings earlier chats in
+            return [{"title": r["title"], "snippet": r["snippet"]} for r in matched if r["hits"] >= 2][:3]
+        seen = {r["id"] for r in matched}
+        latest = await db(store().recent_excerpts, user[0], 5)
+        rows = matched + [r for r in latest if r["id"] not in seen]
+        return [{"title": r["title"], "snippet": r["snippet"]} for r in rows][:5]
     except Exception:
         return []
-
-
-def _admin_ok(http_request):
-    want = os.getenv("ADMIN_TOKEN", "")
-    got = http_request.headers.get("x-admin-token", "")
-    return bool(want) and len(want) >= 24 and hmac.compare_digest(got.encode(), want.encode())
-
-
-@app.get("/api/admin/backup-status")
-async def backup_status(http_request: Request):
-    if not _admin_ok(http_request) or ophis_backup is None:
-        raise HTTPException(status_code=404, detail="Not found")
-    return ophis_backup.status
-
-
-@app.post("/api/admin/backup-now")
-async def backup_now(http_request: Request):
-    if not _admin_ok(http_request) or ophis_backup is None:
-        raise HTTPException(status_code=404, detail="Not found")
-    return await asyncio.to_thread(ophis_backup.run_backup, os.path.join(DATA_DIR, "ophis.db"))
 
 
 def _reply_with_files(result, ip):
@@ -490,7 +470,7 @@ async def talk_stream(req: TalkRequest, http_request: Request):
         raise HTTPException(status_code=413, detail="Attachment is too large.")
     ai_ok = peek_limits(ip, now) is None
     payload = {"text": req.text, "state": req.state, "extra": req.extra, "ai_allowed": ai_ok, "stream": True, "model": safe_model(req.model),
-               "recall": await recall_for(http_request, req.text)}
+               "recall": await recall_for(http_request, req.text), "instructions": (req.instructions or "")[:1500]}
 
     async def events():
         if not _workers:  # no warm worker yet: no live typing, but the answer still arrives
