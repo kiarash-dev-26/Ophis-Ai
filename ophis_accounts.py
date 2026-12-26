@@ -103,6 +103,15 @@ class Store:
                 CREATE TABLE IF NOT EXISTS chats(
                     user_id INTEGER NOT NULL, id TEXT NOT NULL, title TEXT NOT NULL, data TEXT NOT NULL,
                     updated REAL NOT NULL, PRIMARY KEY(user_id, id));
+                CREATE TABLE IF NOT EXISTS shares(
+                    token TEXT PRIMARY KEY, user_id INTEGER NOT NULL, chat_id TEXT NOT NULL, created REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS reminders(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, text TEXT NOT NULL,
+                    due REAL NOT NULL, delivered INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS memory(
+                    user_id INTEGER PRIMARY KEY, data TEXT NOT NULL, updated REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS profile(
+                    user_id INTEGER PRIMARY KEY, data TEXT NOT NULL, updated REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS tombstones(
                     user_id INTEGER NOT NULL, id TEXT NOT NULL, deleted REAL NOT NULL, PRIMARY KEY(user_id, id));
                 CREATE TABLE IF NOT EXISTS state(
@@ -262,6 +271,109 @@ class Store:
                 snippet = text[max(0, pos - 200): pos + 400]
                 out.append({"id": r["id"], "title": r["title"], "updated": r["updated"], "hits": r["hits"], "snippet": snippet})
         return out
+
+    # ---- account settings ----
+    def change_password(self, uid, old, new):
+        if not (8 <= len(new or "") <= 128):
+            raise StoreError("invalid", "The new password must be 8 to 128 characters.")
+        with self._conn() as c:
+            row = c.execute("SELECT pw FROM users WHERE id=?", (uid,)).fetchone()
+        if row is None or not verify_password(old or "", row["pw"]):
+            raise StoreError("invalid", "The current password is wrong.")
+        pw = hash_password(new)
+        with self._lock, self._conn() as c:
+            c.execute("UPDATE users SET pw=? WHERE id=?", (pw, uid))
+            c.execute("DELETE FROM sessions WHERE user_id=?", (uid,))  # signed out everywhere
+
+    def logout_all(self, uid):
+        with self._lock, self._conn() as c:
+            c.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+
+    def delete_account(self, uid, password):
+        with self._conn() as c:
+            row = c.execute("SELECT pw FROM users WHERE id=?", (uid,)).fetchone()
+        if row is None or not verify_password(password or "", row["pw"]):
+            raise StoreError("invalid", "The password is wrong.")
+        with self._lock, self._conn() as c:
+            for table in ("sessions", "chats", "tombstones", "state", "profile"):
+                c.execute(f"DELETE FROM {table} WHERE user_id=?", (uid,))
+            c.execute("DELETE FROM users WHERE id=?", (uid,))
+
+    def get_profile(self, uid):
+        with self._conn() as c:
+            r = c.execute("SELECT data FROM profile WHERE user_id=?", (uid,)).fetchone()
+        return r["data"] if r else ""
+
+    def put_profile(self, uid, text):
+        if not isinstance(text, str) or len(text) > 1000:
+            raise StoreError("invalid", "The profile can be up to 1000 characters.")
+        with self._lock, self._conn() as c:
+            c.execute("INSERT INTO profile(user_id,data,updated) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET data=excluded.data, updated=excluded.updated",
+                      (uid, text.strip(), time.time()))
+
+    # ---- sharing a chat with a link (read-only) ----
+    def create_share(self, uid, chat_id):
+        if self.get_chat(uid, chat_id) is None:
+            raise StoreError("invalid", "Chat not found.")
+        token = secrets.token_urlsafe(18)
+        with self._lock, self._conn() as c:
+            c.execute("INSERT INTO shares(token,user_id,chat_id,created) VALUES(?,?,?,?)", (token, uid, chat_id, time.time()))
+        return token
+
+    def get_shared(self, token):
+        with self._conn() as c:
+            r = c.execute("SELECT s.chat_id, s.user_id FROM shares s WHERE s.token=?", (token,)).fetchone()
+        if r is None:
+            return None
+        chat = self.get_chat(r["user_id"], r["chat_id"])
+        if chat is None:
+            return None
+        try:
+            msgs = json.loads(chat["data"]).get("msgs", [])
+        except (ValueError, AttributeError):
+            msgs = []
+        clean = [{"role": m.get("role", ""), "content": m.get("content", "")} for m in msgs
+                 if isinstance(m, dict) and isinstance(m.get("content"), str)]
+        return {"title": chat["title"], "messages": clean}
+
+    # ---- reminders ----
+    def add_reminder(self, uid, text, due):
+        text = (text or "").strip()
+        if not text or len(text) > 300:
+            raise StoreError("invalid", "The reminder text must be 1 to 300 characters.")
+        with self._lock, self._conn() as c:
+            n = c.execute("SELECT COUNT(*) FROM reminders WHERE user_id=? AND delivered=0", (uid,)).fetchone()[0]
+            if n >= 50:
+                raise StoreError("quota", "You have too many open reminders.")
+            c.execute("INSERT INTO reminders(user_id,text,due) VALUES(?,?,?)", (uid, text, due))
+
+    def list_reminders(self, uid):
+        with self._conn() as c:
+            return [dict(r) for r in c.execute("SELECT id,text,due,delivered FROM reminders WHERE user_id=? ORDER BY due", (uid,))]
+
+    def due_reminders(self, uid, now):
+        """Returns the reminders that are due now and marks them as delivered (so they show once)."""
+        with self._lock, self._conn() as c:
+            rows = [dict(r) for r in c.execute("SELECT id,text,due FROM reminders WHERE user_id=? AND delivered=0 AND due<=?", (uid, now))]
+            for r in rows:
+                c.execute("UPDATE reminders SET delivered=1 WHERE id=?", (r["id"],))
+            c.execute("DELETE FROM reminders WHERE user_id=? AND delivered=1 AND due<?", (uid, now - 7 * 86400))
+        return rows
+
+    def delete_reminder(self, uid, rid):
+        with self._lock, self._conn() as c:
+            return c.execute("DELETE FROM reminders WHERE user_id=? AND id=?", (uid, rid)).rowcount > 0
+
+    # ---- long-term memory summary ----
+    def get_memory(self, uid):
+        with self._conn() as c:
+            r = c.execute("SELECT data, updated FROM memory WHERE user_id=?", (uid,)).fetchone()
+        return dict(r) if r else {"data": "", "updated": 0}
+
+    def put_memory(self, uid, text):
+        with self._lock, self._conn() as c:
+            c.execute("INSERT INTO memory(user_id,data,updated) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET data=excluded.data, updated=excluded.updated",
+                      (uid, text[:2000], time.time()))
 
     def recent_excerpts(self, uid, limit=3):
         """The latest chats of this account, with the start of each conversation (for 'what did we talk about before?')."""

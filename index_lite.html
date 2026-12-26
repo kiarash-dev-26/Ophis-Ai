@@ -726,8 +726,8 @@ function actions(c,m,i){
     btn('down','Bad response',rate('bad'),m.fb==='bad');
     btn('listen','Read aloud (tap again to stop)',()=>{if(isSpeaking())stopSpeech();else speakText(m.content)});
   }
-  if(m.role==='user'&&!m.isimg&&i===c.msgs.map(x=>x.role).lastIndexOf('user'))btn('edit','Edit',b=>editMsg(c,m,b.closest('.turn')));
-  if(m.role==='assistant'&&!m.prompt&&i===c.msgs.length-1)btn('retry','Try again',()=>redo(c));
+  if(m.role==='user'&&!m.isimg)btn('edit','Edit',b=>editMsg(c,m,b.closest('.turn')));
+  if(m.role==='assistant'&&!m.prompt){let u=i-1;while(u>=0&&c.msgs[u].role!=='user')u--;if(u>=0)btn('retry','Try again',()=>redo(c,undefined,u))}
   if(m.vs){
     const go=d=>()=>{const n=m.vi+d;if(n<0||n>=m.vs.length)return;m.vi=n;m.content=m.vs[n];save();drawMsgs()};
     bar.append(h('button',{type:'button',textContent:'‹',onclick:go(-1)}),h('span',{textContent:(m.vi+1)+'/'+m.vs.length}),h('button',{type:'button',textContent:'›',onclick:go(1)}));
@@ -990,10 +990,10 @@ async function respond0(c,um,file,old){
   c.msgs.push(m);busy=false;save();draw();
 }
 // replace the last exchange in place (retry, or edit when text is given)
-function redo(c,text){
+function redo(c,text,at){
   if(busy)return;
   if(!READY){alert('The Python engine is not ready yet. Please wait a few seconds.');return}
-  const i=c.msgs.map(x=>x.role).lastIndexOf('user');if(i<0)return;
+  const i=at===undefined?c.msgs.map(x=>x.role).lastIndexOf('user'):at;if(i<0||!c.msgs[i]||c.msgs[i].role!=='user')return;
   const um=c.msgs[i],file=SENT.get(um),prev=c.msgs[i+1];
   if(um.att&&!file){alert('The attachment is no longer available. Please add it again in a new message.');return}
   // forget the old exchange, only if nothing else changed since then
@@ -1009,7 +1009,7 @@ function editMsg(c,m,turn){
   turn.className='turn';turn.innerHTML='';
   turn.append(h('div',{className:'edit'},box,h('div',{},
     h('button',{type:'button',textContent:'Cancel',onclick:drawMsgs}),
-    h('button',{type:'button',className:'pri',textContent:'Send',onclick:()=>{const v=box.value.trim();if(v)redo(c,v)}}))));
+    h('button',{type:'button',className:'pri',textContent:'Send',onclick:()=>{const v=box.value.trim();if(v)redo(c,v,c.msgs.indexOf(m))}}))));
   box.focus();
 }
 function fit(){const t=$('in');t.style.height='auto';t.style.height=Math.min(t.scrollHeight,180)+'px';ready()}
@@ -1086,6 +1086,9 @@ document.addEventListener('focusin',e=>{if(e.target&&e.target.id==='vmin')vmMicO
 
 // ---- Personal instructions: a short note about how Ophis should answer you ----
 function pinstGet(){try{return localStorage.getItem('ophis_pinst')||''}catch(e){return ''}}
+function projects(){try{return JSON.parse(localStorage.getItem('ophis_projects')||'{}')||{}}catch(e){return {}}}
+function saveProjects(p){try{localStorage.setItem('ophis_projects',JSON.stringify(p))}catch(e){}}
+function effInstr(){let t=pinstGet();const c=chat();if(c&&c.project){const p=projects()[c.project];if(p&&p.instructions)t=(t?t+'\n':'')+p.instructions}return t}
 function openPinst(){
   if(document.getElementById('pinstmodal'))return;
   const ov=document.createElement('div');ov.id='pinstmodal';ov.setAttribute('role','dialog');
@@ -1121,7 +1124,7 @@ document.addEventListener('click',e=>{if(e.target&&e.target.closest&&e.target.cl
     x.open('POST','/api/talk',false);
     x.setRequestHeader('Content-Type','application/json');
     let extra=null;try{extra=window.OPHIS_EXTRA?JSON.parse(window.OPHIS_EXTRA):null}catch(e){}
-    const body=JSON.stringify({text:String(text).split('/home/pyodide/').join(''),state:STATE,extra,model:pickedModel(),instructions:pinstGet()});
+    const body=JSON.stringify({text:String(text).split('/home/pyodide/').join(''),state:STATE,extra,model:pickedModel(),instructions:effInstr()});
     try{x.send(body)}catch(e){return JSON.stringify({reply:'Could not reach the Ophis server. Please check your connection and try again.',state:STATE})}
     let j=null;try{j=JSON.parse(x.responseText)}catch(e){}
     if(x.status===429)return JSON.stringify({limit:j||{scope:'minute',reset_at:Math.floor(Date.now()/1000)+60},reply:'',state:''});
@@ -1133,7 +1136,7 @@ document.addEventListener('click',e=>{if(e.target&&e.target.closest&&e.target.cl
   }
   async function talkStream(text,onDelta){
     let extra=null;try{extra=window.OPHIS_EXTRA?JSON.parse(window.OPHIS_EXTRA):null}catch(e){}
-    const body=JSON.stringify({text:String(text).split('/home/pyodide/').join(''),state:STATE,extra,model:pickedModel(),instructions:pinstGet()});
+    const body=JSON.stringify({text:String(text).split('/home/pyodide/').join(''),state:STATE,extra,model:pickedModel(),instructions:effInstr()});
     let r,partial='';
     const ctl=new AbortController();if(STOPREQ)ctl.abort();window.OPHIS_STOP=()=>ctl.abort();
     const stopped=()=>({stopped:true,reply:partial,state:STATE});
@@ -1230,7 +1233,7 @@ document.addEventListener('click',e=>{if(e.target&&e.target.closest&&e.target.cl
       for(const c of S.chats.slice()){
         if(!ACC.token)break;if(!c.msgs.length)continue;
         const sg=sigOf(c);if(SYNCED[c.id]===sg)continue;
-        const now=Date.now()/1000;const r=await api('PUT','/api/chats/'+encodeURIComponent(c.id),{title:c.title||'',data:JSON.stringify({msgs:c.msgs},strip),updated:now});
+        const now=Date.now()/1000;const r=await api('PUT','/api/chats/'+encodeURIComponent(c.id),{title:c.title||'',data:JSON.stringify({msgs:c.msgs,project:c.project||''},strip),updated:now});
         if(r.ok){SYNCED[c.id]=sg;UPD[c.id]=now;saveUpd()}
         else if(r.status===400||r.status===413){SYNCED[c.id]=sg;note('One chat could not be saved to your account: '+errText(r))}
         else break;
@@ -1256,7 +1259,7 @@ document.addEventListener('click',e=>{if(e.target&&e.target.closest&&e.target.cl
       await Promise.all(todo.slice(i,i+5).map(async x=>{
         const r=await api('GET','/api/chats/'+encodeURIComponent(x.id));if(!r.ok)return;
         let d={};try{d=JSON.parse(r.j.data)}catch(e){}
-        const c={id:r.j.id,title:r.j.title||'Chat',msgs:Array.isArray(d.msgs)?d.msgs:[]};
+        const c={id:r.j.id,title:r.j.title||'Chat',msgs:Array.isArray(d.msgs)?d.msgs:[],project:d.project||''};
         const k=S.chats.findIndex(z=>z.id===c.id);
         if(k>=0)S.chats[k]=c;else S.chats.push(c);
         SYNCED[c.id]=sigOf(c);UPD[c.id]=x.updated;changed=true;
@@ -1301,18 +1304,82 @@ document.addEventListener('click',e=>{if(e.target&&e.target.closest&&e.target.cl
     refresh();note('Logged out. Chats stay on this device until you clear the browser data.');
   }
   function el(tag,css,text){const e=document.createElement(tag);if(css)e.style.cssText=css;if(text!==undefined)e.textContent=text;return e}
+  // ---- small form dialogs used by the account screen ----
+  function formDialog(title,intro,fields,okText,onOk,danger){
+    const ov=el('div','position:fixed;inset:0;z-index:10000;background:rgba(20,10,40,.45);display:flex;align-items:center;justify-content:center;padding:16px');
+    const card=el('div','background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:18px;padding:18px;width:min(92vw,400px);box-shadow:0 12px 40px rgba(0,0,0,.3);font:inherit');
+    card.append(el('b','font-size:17px;display:block;margin-bottom:6px',title));
+    if(intro)card.append(el('p','margin:0 0 8px;color:var(--dim);font-size:13px;line-height:1.5',intro));
+    const inputs=fields.map(f=>{const i=el('input','width:100%;padding:12px;border:1px solid var(--line);border-radius:12px;background:var(--bg);color:var(--ink);font:inherit;margin-top:8px;box-sizing:border-box');i.type=f.type||'password';i.placeholder=f.label;i.setAttribute('autocomplete',f.ac||'off');card.append(i);return i});
+    const msg=el('p','min-height:18px;margin:8px 0 0;color:var(--err);font-size:14px');card.append(msg);
+    const row=el('div','display:flex;gap:10px;margin-top:10px');
+    const cancel=el('button','flex:1;background:transparent;color:var(--ink);border:1px solid var(--line);border-radius:12px;padding:11px;font:inherit;cursor:pointer','Cancel');
+    const ok=el('button',danger?'flex:1;background:#b3261e;color:#fff;border:0;border-radius:12px;padding:11px;font:inherit;cursor:pointer':'flex:1;background:var(--eye);color:#fff;border:0;border-radius:12px;padding:11px;font:inherit;cursor:pointer',okText);
+    const close=()=>ov.remove();cancel.onclick=close;
+    ok.onclick=async()=>{ok.disabled=true;msg.textContent='';const r=await onOk(inputs.map(i=>i.value),close);if(r)msg.textContent=r;ok.disabled=false};
+    row.append(cancel,ok);card.append(row);ov.append(card);ov.addEventListener('click',e=>{if(e.target===ov)close()});document.body.append(ov);
+    if(inputs[0])inputs[0].focus();
+  }
+  async function accountCall(method,path,body){const r=await api(method,path,body);return r}
+  function openProfile(){
+    const ov=el('div','position:fixed;inset:0;z-index:10000;background:rgba(20,10,40,.45);display:flex;align-items:center;justify-content:center;padding:16px');
+    const card=el('div','background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:18px;padding:18px;width:min(92vw,420px);font:inherit');
+    card.append(el('b','font-size:17px;display:block;margin-bottom:6px','Your profile'));
+    card.append(el('p','margin:0 0 8px;color:var(--dim);font-size:13px;line-height:1.5','Facts Ophis should always know about you: your name, work, interests. Up to 1000 characters.'));
+    const ta=el('textarea','width:100%;box-sizing:border-box;padding:12px;border-radius:12px;border:1px solid var(--line);background:var(--bg);color:var(--ink);font:inherit;font-size:15px;min-height:140px;resize:vertical');
+    ta.maxLength=1000;ta.dir='auto';card.append(ta);
+    const msg=el('p','min-height:18px;margin:8px 0 0;color:var(--err);font-size:14px');card.append(msg);
+    const row=el('div','display:flex;gap:10px;margin-top:10px');
+    const cancel=el('button','flex:1;background:transparent;color:var(--ink);border:1px solid var(--line);border-radius:12px;padding:11px;font:inherit;cursor:pointer','Cancel');
+    const save=el('button','flex:1;background:var(--eye);color:#fff;border:0;border-radius:12px;padding:11px;font:inherit;cursor:pointer','Save');
+    cancel.onclick=()=>ov.remove();
+    save.onclick=async()=>{const r=await accountCall('PUT','/api/profile',{text:ta.value});if(r.ok){ov.remove();note('Profile saved.')}else msg.textContent=errText(r)};
+    row.append(cancel,save);card.append(row);ov.append(card);document.body.append(ov);
+    accountCall('GET','/api/profile').then(r=>{if(r.ok)ta.value=r.j.text||''});
+  }
+  async function shareCurrent(){
+    const c=chat();if(!c||!c.msgs.length){note('Open a chat with messages first.');return}
+    await push();
+    const r=await accountCall('POST','/api/chats/'+encodeURIComponent(c.id)+'/share');
+    if(!r.ok){note(errText(r));return}
+    const link=location.origin+r.j.path;
+    try{await navigator.clipboard.writeText(link);note('Link copied: '+link)}catch(e){note('Your link: '+link)}
+  }
+  setInterval(async()=>{
+    if(!ACC.token||document.visibilityState!=='visible')return;
+    const r=await accountCall('GET','/api/reminders/due');if(!r.ok||!r.j.due)return;
+    for(const d of r.j.due){note('Reminder: '+d.text);try{if(window.Notification&&Notification.permission==='granted')new Notification('Ophis',{body:d.text})}catch(e){}}
+  },30000);
+  function downloadMyChats(){
+    const parts=['# Ophis chats','']; for(const c of S.chats){parts.push('## '+(c.title||'Chat'));for(const m of c.msgs){if(m.img)continue;parts.push('**'+(m.role==='user'?'You':'Ophis')+':** '+String(m.content||'').replace(/\n/g,'\n\n'));parts.push('')}parts.push('---','')}
+    const blob=new Blob([parts.join('\n')],{type:'text/markdown'});const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='ophis-chats.md';document.body.append(a);a.click();setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove()},1000);
+  }
   function open(){
     if(document.getElementById('accmodal'))return;
     const ov=el('div','position:fixed;inset:0;z-index:9999;background:rgba(20,10,40,.45);display:flex;align-items:center;justify-content:center;padding:16px');
     ov.id='accmodal';ov.setAttribute('role','dialog');
-    const card=el('div','background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:18px;padding:20px;width:min(92vw,380px);box-shadow:0 12px 40px rgba(0,0,0,.3);font:inherit');
+    const card=el('div','background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:18px;padding:20px;width:min(92vw,380px);box-shadow:0 12px 40px rgba(0,0,0,.3);font:inherit;max-height:88vh;overflow:auto');
     const close=()=>ov.remove();
-    const btn=(t,primary)=>{const b=el('button',primary?'background:var(--eye);color:#fff;border:0;border-radius:12px;padding:11px 16px;font:inherit;cursor:pointer;flex:1':'background:transparent;color:var(--ink);border:1px solid var(--line);border-radius:12px;padding:11px 16px;font:inherit;cursor:pointer;flex:1',t);b.type='button';return b};
+    const btn=(t,primary)=>{const b=el('button',primary?'background:var(--eye);color:#fff;border:0;border-radius:12px;padding:11px 16px;font:inherit;cursor:pointer;width:100%':'background:transparent;color:var(--ink);border:1px solid var(--line);border-radius:12px;padding:11px 16px;font:inherit;cursor:pointer;width:100%',t);b.type='button';return b};
     if(ACC.token){
       card.append(el('b','font-size:18px;display:block','Account'));
-      card.append(el('p','margin:12px 0;color:var(--dim);line-height:1.5','Signed in as '+ACC.user+'. Your chats and Ophis memory are saved to your account.'));
-      const row=el('div','display:flex;gap:10px;margin-top:14px'),out=btn('Log out',false),cl=btn('Close',true);
-      out.onclick=async()=>{await logout();close()};cl.onclick=close;row.append(out,cl);card.append(row);
+      card.append(el('p','margin:8px 0 12px;color:var(--dim);line-height:1.5','Signed in as '+ACC.user+'.'));
+      const list=el('div','display:flex;flex-direction:column;gap:10px');
+      const pr=btn('Profile',false);pr.onclick=()=>{close();openProfile()};
+      const pw=btn('Change password',false);pw.onclick=()=>{close();formDialog('Change password','',[{label:'Current password',ac:'current-password'},{label:'New password (8+ characters)',ac:'new-password'}],'Change',async([o,n],done)=>{const r=await accountCall('POST','/api/account/password',{old:o,new:n});if(!r.ok)return errText(r);ACC.token=r.j.token;try{localStorage.setItem('ophis_token',ACC.token)}catch(e){}done();note('Password changed. Other devices were signed out.')})};
+      const dl=btn('Download my chats',false);dl.onclick=()=>downloadMyChats();
+      const lo=btn('Sign out everywhere',false);lo.onclick=()=>{close();formDialog('Sign out everywhere','This signs out all your devices, including this one.',[],'Sign out everywhere',async(_,done)=>{const r=await accountCall('POST','/api/account/logout-all');if(!r.ok)return errText(r);await logout();done()})};
+      const out=btn('Log out',false);out.onclick=async()=>{await logout();close()};
+      const del=btn('Delete account',false);del.style.color='#b3261e';del.onclick=()=>{close();formDialog('Delete account','This permanently deletes your account, chats and memory on the server. It cannot be undone. Download your chats first if you want to keep them.',[{label:'Your password',ac:'current-password'}],'Delete forever',async([p],done)=>{const r=await accountCall('POST','/api/account/delete',{password:p});if(!r.ok)return errText(r);ACC.token=null;ACC.user=null;SYNCED={};try{localStorage.removeItem('ophis_token');localStorage.removeItem('ophis_user')}catch(e){}refresh();done();note('Your account was deleted.')},true)};
+      const shB=btn('Share this chat (read-only link)',false);shB.onclick=()=>{close();shareCurrent()};
+      const npB=btn('New project',false);npB.onclick=()=>{close();formDialog('New project','A project has its own instructions for every chat inside it.',[{label:'Project name',type:'text',ac:'off'},{label:'Instructions for this project (optional)',type:'text',ac:'off'}],'Create',async([n,ins],done)=>{if(!n.trim())return 'Please enter a name.';const p=projects();p[n.trim()]={instructions:ins.trim()};saveProjects(p);done();note('Project created.')})};
+      const mvB=btn('Move this chat to a project',false);mvB.onclick=()=>{close();formDialog('Move this chat','Leave the name empty to remove the chat from its project.',[{label:'Project name',type:'text',ac:'off'}],'Move',async([n],done)=>{const c=chat();if(!c)return 'Open a chat first.';const name=n.trim();if(name){const p=projects();if(!p[name]){p[name]={instructions:''};saveProjects(p)}c.project=name}else c.project='';save();done();note(name?'Moved to '+name+'.':'Removed from project.')})};
+      const memB=btn('Update my memory from my chats',false);memB.onclick=async()=>{close();note('Reading your chats...');const r=await accountCall('POST','/api/memory/summarize');note(r.ok?'Memory updated.':errText(r))};
+      const remB=btn('New reminder',false);remB.onclick=()=>{close();formDialog('New reminder','Ophis will remind you here when the time comes (keep this page open).',[{label:'What to remember',type:'text',ac:'off'},{label:'In how many minutes?',type:'text',ac:'off'}],'Set reminder',async([t,mi],done)=>{const m=parseInt(mi,10);if(!t.trim()||!(m>=1))return 'Enter the text and a number of minutes.';const r=await accountCall('POST','/api/reminders',{text:t.trim(),minutes:m});if(!r.ok)return errText(r);done();note('Reminder set for '+m+' minute(s).')})};
+      const legal=el('p','margin:12px 0 0;font-size:13px;color:var(--dim);text-align:center');
+      const t=el('a','',"Terms");t.href='/terms';t.target='_blank';const pv=el('a','',"Privacy");pv.href='/privacy';pv.target='_blank';legal.append(t,' · ',pv);
+      const cl=btn('Close',true);cl.onclick=close;
+      list.append(pr,pw,dl,shB,npB,mvB,memB,remB,lo,out,del);card.append(list,legal,el('div','height:10px'),cl);
     }else{
       const inp=(ph,type,ac)=>{const i=el('input','width:100%;padding:12px;border:1px solid var(--line);border-radius:12px;background:var(--bg);color:var(--ink);font:inherit;margin-top:10px;box-sizing:border-box');i.placeholder=ph;i.type=type;i.setAttribute('autocomplete',ac);i.setAttribute('autocapitalize','none');i.setAttribute('spellcheck','false');return i};
       card.append(el('b','font-size:18px;display:block','Log in or create an account'));
@@ -1320,8 +1387,8 @@ document.addEventListener('click',e=>{if(e.target&&e.target.closest&&e.target.cl
       const msg=el('p','min-height:20px;margin:10px 0 0;color:var(--err);font-size:14px');msg.setAttribute('aria-live','polite');
       card.append(u,p,msg);
       const row=el('div','display:flex;gap:10px;margin-top:8px'),li=btn('Log in',true),su=btn('Create account',false);row.append(li,su);card.append(row);
-      card.append(el('p','margin:12px 0 0;color:var(--dim);font-size:12.5px;line-height:1.5','Use your email address. If you forget your password it cannot be recovered yet. Images are not saved to your account.'));
-      const cl=btn('Close',false);cl.style.cssText+=';width:100%;margin-top:10px';cl.onclick=close;card.append(cl);
+      card.append(el('p','margin:12px 0 0;color:var(--dim);font-size:12.5px;line-height:1.5','Use your email address. If you forget your password it cannot be recovered yet.'));
+      const cl=btn('Close',false);cl.style.marginTop='10px';cl.onclick=close;card.append(cl);
       const go=async mode=>{li.disabled=su.disabled=true;msg.style.color='var(--dim)';msg.textContent='Please wait...';
         const r=await submit(mode,u.value.trim(),p.value);li.disabled=su.disabled=false;
         if(r.ok){close();note(r.msg)}else{msg.style.color='var(--err)';msg.textContent=r.msg}};

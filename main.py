@@ -375,7 +375,7 @@ async def talk(req: TalkRequest, http_request: Request):
     ai_ok = peek_limits(ip, now) is None
     result = await run_engine(
         {"text": req.text, "state": req.state, "extra": req.extra, "ai_allowed": ai_ok, "model": safe_model(req.model),
-         "recall": await recall_for(http_request, req.text), "instructions": (req.instructions or "")[:1500]}
+         "recall": await recall_for(http_request, req.text), "instructions": ((req.instructions or "")[:1500] + "\nAbout the user: " + (await profile_for(http_request)))[:3000]}
     )
     if result.get("ai_attempted"):
         t = time.time()
@@ -470,7 +470,7 @@ async def talk_stream(req: TalkRequest, http_request: Request):
         raise HTTPException(status_code=413, detail="Attachment is too large.")
     ai_ok = peek_limits(ip, now) is None
     payload = {"text": req.text, "state": req.state, "extra": req.extra, "ai_allowed": ai_ok, "stream": True, "model": safe_model(req.model),
-               "recall": await recall_for(http_request, req.text), "instructions": (req.instructions or "")[:1500]}
+               "recall": await recall_for(http_request, req.text), "instructions": ((req.instructions or "")[:1500] + "\nAbout the user: " + (await profile_for(http_request)))[:3000]}
 
     async def events():
         if not _workers:  # no warm worker yet: no live typing, but the answer still arrives
@@ -540,6 +540,7 @@ _SITE = Path(__file__).resolve().parent / "index.html"
 TTS_MODEL = os.getenv("TTS_MODEL", "gemini-3.8-flash-tts")
 TTS_VOICE = os.getenv("TTS_VOICE", "Kore")
 STT_MODEL = os.getenv("STT_MODEL", "whisper-1")
+DEFAULT_MODEL_NAME = os.getenv("GAPGPT_MODEL", "gpt-6-luna")
 IMAGE_MODEL = os.getenv("IMAGE_MODEL", "gpt-image-2")
 MAX_AUDIO_BYTES = 5_000_000
 ENHANCER = """You turn a user's image request (often in Persian) into one precise English prompt for an image model.
@@ -916,6 +917,210 @@ async def login(req: AccountRequest, http_request: Request):
 async def logout(http_request: Request):
     await db(store().end_session, bearer(http_request))
     return {"ok": True}
+
+
+class PasswordChange(BaseModel):
+    old: str = Field(max_length=200)
+    new: str = Field(max_length=200)
+
+
+class DeleteAccount(BaseModel):
+    password: str = Field(max_length=200)
+
+
+class ProfilePut(BaseModel):
+    text: str = Field(default="", max_length=1000)
+
+
+@app.post("/api/account/password")
+async def change_password(req: PasswordChange, http_request: Request):
+    uid, username = await auth_user(http_request)
+    await db(store().change_password, uid, req.old, req.new)
+    token = await db(store().new_session, uid)  # this device stays signed in
+    return {"token": token, "username": username}
+
+
+@app.post("/api/account/logout-all")
+async def logout_all(http_request: Request):
+    uid, _ = await auth_user(http_request)
+    await db(store().logout_all, uid)
+    return {"ok": True}
+
+
+@app.post("/api/account/delete")
+async def delete_account(req: DeleteAccount, http_request: Request):
+    uid, _ = await auth_user(http_request)
+    await db(store().delete_account, uid, req.password)
+    return {"ok": True}
+
+
+@app.get("/api/profile")
+async def profile_get(http_request: Request):
+    uid, _ = await auth_user(http_request)
+    return {"text": await db(store().get_profile, uid)}
+
+
+@app.put("/api/profile")
+async def profile_put(req: ProfilePut, http_request: Request):
+    uid, _ = await auth_user(http_request)
+    await db(store().put_profile, uid, req.text)
+    return {"ok": True}
+
+
+async def profile_for(http_request):
+    """The account's profile text, added to every chat request of a signed-in user."""
+    token = bearer(http_request)
+    if not token:
+        return ""
+    try:
+        user = await db(store().user_for_token, token)
+        if not user:
+            return ""
+        prof = await db(store().get_profile, user[0])
+        mem = (await db(store().get_memory, user[0]))["data"]
+        return prof + ("\nWhat Ophis remembers about the user: " + mem if mem else "")
+    except Exception:
+        return ""
+
+
+PAGE_TERMS = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Terms</title>
+<body style="font:16px/1.7 system-ui;max-width:720px;margin:32px auto;padding:0 18px"><h2>Terms of use</h2>
+<p>Ophis is a personal AI assistant. Answers are produced by AI and can be wrong; check important information yourself.</p>
+<p>Do not use Ophis for illegal activity, to harm others, or to send spam. The service may change, pause or end at any time.</p>
+<p>Ophis یک دستیار هوش مصنوعی است. پاسخ‌ها ممکن است اشتباه باشند؛ مطالب مهم را خودت بررسی کن. استفاده برای کار غیرقانونی یا آزار دیگران مجاز نیست.</p></body>"""
+PAGE_PRIVACY = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Privacy</title>
+<body style="font:16px/1.7 system-ui;max-width:720px;margin:32px auto;padding:0 18px"><h2>Privacy</h2>
+<p>We store your email (your login), a salted hash of your password (never the password itself), your chats, your Ophis memory and your profile, only to run the service for you.</p>
+<p>Chat messages are sent to an AI provider to produce answers. Uploaded files are used only for the request. Generated files stay in memory for about 10 minutes.</p>
+<p>You can download all your chats, change your password, sign out everywhere and delete your account at any time from Settings.</p>
+<p>داده‌های تو (ایمیل، هش رمز، گفتگوها، حافظه و پروفایل) فقط برای ارائه‌ی سرویس نگه‌داری می‌شوند. می‌توانی همه‌ی گفتگوها را دانلود کنی یا حسابت را حذف کنی.</p></body>"""
+
+
+@app.get("/terms", include_in_schema=False)
+async def terms():
+    return Response(content=PAGE_TERMS, media_type="text/html; charset=utf-8")
+
+
+@app.get("/privacy", include_in_schema=False)
+async def privacy():
+    return Response(content=PAGE_PRIVACY, media_type="text/html; charset=utf-8")
+
+
+@app.middleware("http")
+async def maintenance_mode(request, call_next):
+    """Set MAINTENANCE=1 on the server to show a 'back soon' page instead of the app."""
+    if os.getenv("MAINTENANCE", "") == "1" and not request.url.path.startswith("/api/"):
+        return Response(content="<!doctype html><meta charset=utf-8><title>Ophis</title><body style='font:17px system-ui;text-align:center;padding:60px 20px'>Ophis is being updated. We will be back very soon.<br>Ophis در حال به‌روزرسانی است و به‌زودی برمی‌گردد.</body>",
+                        media_type="text/html; charset=utf-8", status_code=503)
+    return await call_next(request)
+
+
+@app.exception_handler(Exception)
+async def unexpected_error(request, exc):
+    """A clear message instead of a crash page, for any unexpected error."""
+    return JSONResponse(status_code=500, content={"detail": "Something went wrong on the server. Please try again in a moment."})
+
+
+class ReminderNew(BaseModel):
+    text: str = Field(max_length=300)
+    minutes: int = Field(ge=1, le=10080)
+
+
+@app.post("/api/chats/{chat_id}/share")
+async def share_chat(chat_id: str, http_request: Request):
+    uid, _ = await auth_user(http_request)
+    token = await db(store().create_share, uid, chat_id)
+    return {"token": token, "path": "/shared/" + token}
+
+
+@app.get("/api/shared/{token}")
+async def shared_json(token: str):
+    data = await db(store().get_shared, token)
+    if data is None:
+        raise HTTPException(status_code=404, detail="This link is not available.")
+    return data
+
+
+@app.get("/shared/{token}", include_in_schema=False)
+async def shared_page(token: str):
+    import html as _html
+    data = await db(store().get_shared, token)
+    if data is None:
+        return Response(content="<!doctype html><meta charset=utf-8><body style='font:16px system-ui;padding:30px'>This link is not available.</body>", media_type="text/html; charset=utf-8", status_code=404)
+    rows = "".join(
+        "<div style='margin:14px 0;padding:12px 14px;border-radius:14px;background:%s'><small style='color:#777'>%s</small><div style='white-space:pre-wrap;margin-top:4px'>%s</div></div>"
+        % ("#f1ecfb" if m["role"] == "user" else "#fff", "You" if m["role"] == "user" else "Ophis", _html.escape(str(m["content"])))
+        for m in data["messages"])
+    page = ("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>%s</title>"
+            "<body style='font:16px/1.6 system-ui;max-width:720px;margin:24px auto;padding:0 16px'><h2>%s</h2><p style='color:#777'>Shared from Ophis (read-only)</p>%s</body>"
+            % (_html.escape(data["title"]), _html.escape(data["title"]), rows))
+    return Response(content=page, media_type="text/html; charset=utf-8")
+
+
+@app.post("/api/reminders")
+async def reminder_add(req: ReminderNew, http_request: Request):
+    uid, _ = await auth_user(http_request)
+    await db(store().add_reminder, uid, req.text, time.time() + req.minutes * 60)
+    return {"ok": True}
+
+
+@app.get("/api/reminders")
+async def reminder_list(http_request: Request):
+    uid, _ = await auth_user(http_request)
+    return {"reminders": await db(store().list_reminders, uid)}
+
+
+@app.get("/api/reminders/due")
+async def reminder_due(http_request: Request):
+    uid, _ = await auth_user(http_request)
+    return {"due": await db(store().due_reminders, uid, time.time())}
+
+
+@app.delete("/api/reminders/{rid}")
+async def reminder_delete(rid: int, http_request: Request):
+    uid, _ = await auth_user(http_request)
+    return {"deleted": await db(store().delete_reminder, uid, rid)}
+
+
+@app.get("/api/memory")
+async def memory_get(http_request: Request):
+    uid, _ = await auth_user(http_request)
+    return await db(store().get_memory, uid)
+
+
+@app.post("/api/memory/summarize")
+async def memory_summarize(http_request: Request):
+    """Reads the latest chats and writes a short summary of what Ophis should remember about the user."""
+    uid, _ = await auth_user(http_request)
+    cur = await db(store().get_memory, uid)
+    if time.time() - cur["updated"] < 3600:
+        return JSONResponse(status_code=429, content={"detail": "The memory was updated recently. Try again in an hour."})
+    texts = []
+    for c in (await db(store().list_chats, uid))[:15]:
+        ch = await db(store().get_chat, uid, c["id"])
+        try:
+            msgs = json.loads(ch["data"]).get("msgs", [])
+        except (ValueError, AttributeError, TypeError):
+            msgs = []
+        users = [str(m.get("content", ""))[:300] for m in msgs if isinstance(m, dict) and m.get("role") == "user"]
+        if users:
+            texts.append("Chat " + str(c["title"]) + ": " + " | ".join(users[:6]))
+    material = "\n".join(texts)[:6000]
+    if not material:
+        raise HTTPException(status_code=400, detail="There are no chats to learn from yet.")
+    r = await upstream_post("/chat/completions", 90, json={
+        "model": DEFAULT_MODEL_NAME, "temperature": 0.2, "max_tokens": 400,
+        "messages": [
+            {"role": "system", "content": "Write a short memory about the user from their own messages: name, work, interests, preferences and ongoing projects. Under 800 characters. Use the language the user writes in. Do not invent facts. Do not store passwords, identifiers or health details."},
+            {"role": "user", "content": material}]})
+    if r.status_code != 200:
+        return upstream_error(r)
+    try:
+        text = str(r.json()["choices"][0]["message"]["content"]).strip()[:2000]
+    except (ValueError, KeyError, IndexError):
+        return upstream_error(r)
+    await db(store().put_memory, uid, text)
+    return {"memory": text}
 
 
 @app.get("/api/account/me")
