@@ -27,9 +27,9 @@ from pydantic import BaseModel, Field
 
 load_dotenv()
 
-API_KEY = os.getenv("GAPGPT_API_KEY", "").strip()
-BASE_URL = os.getenv("GAPGPT_BASE_URL", "https://api.gapgpt.ir/v1").strip()
-MODEL = os.getenv("GAPGPT_MODEL", "gpt-6-luna").strip()
+API_KEY = (os.getenv("AI_API_KEY") or os.getenv("GAPGPT_API_KEY", "")).strip()
+BASE_URL = (os.getenv("GAPGPT_BASE_URL") or os.getenv("AI_BASE_URL") or "https://api.gapgpt.ir/v1").strip()
+MODEL = (os.getenv("GAPGPT_MODEL") or os.getenv("AI_MODEL") or "gpt-6-luna").strip()
 APP_ENV = os.getenv("APP_ENV", "development").strip().lower()
 
 # In production, set CORS_ORIGINS to the exact HTTPS origin(s) of the Ophis website.
@@ -44,9 +44,11 @@ CORS_ORIGINS = [
 async def lifespan(_app):
     # Warm the engine in the background so the server itself starts immediately.
     task = asyncio.create_task(start_pool())
+    backup_task = asyncio.create_task(backup_forever())
     backup_task = asyncio.create_task(ophis_backup.backup_loop(os.path.join(DATA_DIR, "ophis.db"))) if ophis_backup else None
     yield
     task.cancel()
+    backup_task.cancel()
     if backup_task:
         backup_task.cancel()
     await stop_pool()
@@ -290,7 +292,7 @@ async def chat(request: ChatRequest, http_request: Request):
     if not API_KEY:
         raise HTTPException(
             status_code=503,
-            detail="Backend is not configured. Set GAPGPT_API_KEY in backend/.env.",
+            detail="The AI service is not configured. Set AI_API_KEY in the server settings.",
         )
 
     ip = http_request.client.host if http_request.client else "unknown"
@@ -343,7 +345,7 @@ async def chat(request: ChatRequest, http_request: Request):
             payload = json.dumps(
                 {
                     "type": "error",
-                    "message": "ارتباط با سرویس هوش مصنوعی ناموفق بود. تنظیمات API و دسترسی سرویس را بررسی کنید.",
+                    "message": "Could not reach the AI service. Check the API key and the server settings.",
                 },
                 ensure_ascii=False,
             )
@@ -367,6 +369,7 @@ async def talk(req: TalkRequest, http_request: Request):
     and goes back with the answer; nothing is stored here."""
     ip = http_request.client.host if http_request.client else "unknown"
     now = time.time()
+    req = await with_link_text(req)
     burst = talk_burst_blocked(ip, now)
     if burst:
         return limit_response("minute", burst, now)
@@ -375,6 +378,9 @@ async def talk(req: TalkRequest, http_request: Request):
     ai_ok = peek_limits(ip, now) is None
     if ai_ok and not chat_budget_ok():
         return JSONResponse(status_code=503, content={"detail": "Ophis has reached its daily capacity. Please try again tomorrow."})
+    if ai_ok and not user_quota_ok(await visitor_key(http_request, ip)):
+        return JSONResponse(status_code=429, content={"detail": "You reached today's limit of answers. It resets tomorrow."})
+    t0 = time.time()
     result = await run_engine(
         {"text": req.text, "state": req.state, "extra": req.extra, "ai_allowed": ai_ok, "model": safe_model(req.model),
          "recall": await recall_for(http_request, req.text), "instructions": ((req.instructions or "")[:1500] + "\nAbout the user: " + (await profile_for(http_request)))[:3000]}
@@ -386,6 +392,7 @@ async def talk(req: TalkRequest, http_request: Request):
         else:
             scope, reset_at = peek_limits(ip, t) or ("minute", t + 60)
             return limit_response(scope, reset_at, t)
+    log_event("answer", ms=int((time.time() - t0) * 1000), model=safe_model(req.model), ai=bool(result.get("ai_attempted")))
     return {
         "reply": _reply_with_files(result, ip),
         "state": result.get("state", ""),
@@ -393,7 +400,7 @@ async def talk(req: TalkRequest, http_request: Request):
     }
 
 
-ALLOWED_MODELS = {"gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.3-astra"}
+ALLOWED_MODELS = set(x.strip() for x in os.getenv("ALLOWED_MODELS", "gpt-6.1-terra,gpt-6.2-sol,gpt-6.3-astra").split(",") if x.strip())
 
 
 def safe_model(name):
@@ -401,8 +408,8 @@ def safe_model(name):
     return name if name in ALLOWED_MODELS else ""
 
 
-RECALL_WORDS = re.compile(r"قبل|قبلاً|قبلا|قبلی|پیش(?:تر)?|گذشته|دفعه|آخرین بار|یادت|یادته|یادم|یادمه|یادتونه|یادتان|گفت(?:ی|یم|یید|ین|م|ه|ه‌ام|ه‌ای|ه بودی|ه بودم|ه بودیم|ه بودید|ه بودند|ند)|گفتگوی? قبلی|گفت‌وگوی قبلی|چت قبلی|درباره‌ی? (?:چی|چه|چیزی)|چی گفتیم|چی شد|before|earlier|previous|last time|remember|you said|i said|we talked|we discussed|did i tell|i told you|last conversation|past chat|以前|前に|前回|この前|さっき|覚えて|話した|言った", re.I)
-STOP = {"the", "and", "what", "that", "this", "with", "from", "have", "your", "about", "چی", "این", "اون", "آن", "است", "هست", "برای", "که", "با", "در", "من", "تو", "می", "یه", "یک", "را", "و"}
+RECALL_WORDS = re.compile(r"قبل|قبلاً|قبلا|قبلی|پیش(?:تر)?|گذشته|دفعه|آخرین بار|یادت|یادته|یادم|یادمه|یادتونه|یادتان|گفت(?:ی|یم|یید|ین|م|ه|ه‌ام|ه‌ای|ه بودی|ه بودم|ه بودیم|ه بودید|ه بودند|ند)|گفتگوی? قبلی|گفت‌وگوی قبلی|چت قبلی|درباره‌ی? (?:چی|چه|چیزی)|چی گفتیم|چی شد|before|earlier|previous|last time|remember|you said|i said|we talked|we discussed|did i tell|i told you|last conversation|past chat|earlier chat|as we discussed|you mentioned|前回|以前|前に|この前|さっき|覚えて|話した|言った", re.I)
+STOP = {"the", "and", "what", "that", "this", "with", "from", "have", "your", "about", "is", "are", "was", "were", "for", "how", "why", "can", "you", "please", "چی", "این", "اون", "آن", "است", "هست", "برای", "که", "با", "در", "من", "تو", "می", "یه", "یک", "را", "و"}
 
 
 async def recall_for(http_request, text):
@@ -429,6 +436,300 @@ async def recall_for(http_request, text):
         return []
 
 
+# ---------------------------------------------------------------------------
+# Activity log (no message text is stored), per-user daily quota, safe web reading, admin stats
+# ---------------------------------------------------------------------------
+LOG_FILE = os.path.join(DATA_DIR, "activity.log")
+USER_DAY_LIMIT = int(os.getenv("USER_DAY_LIMIT", "200"))  # answers per visitor per day
+ADMIN_EMAIL = os.getenv("ADMIN_EMAIL", "").strip().lower()
+_log_lock = __import__("threading").Lock()
+_quota_lock = __import__("threading").Lock()
+
+
+def log_event(kind, **fields):
+    """One short line per event: time, kind and numbers only."""
+    import json as _j
+    line = _j.dumps({"t": int(time.time()), "kind": kind, **fields}, ensure_ascii=False)
+    with _log_lock:
+        try:
+            if os.path.exists(LOG_FILE) and os.path.getsize(LOG_FILE) > 2_000_000:
+                with open(LOG_FILE, encoding="utf-8") as f:
+                    keep = f.readlines()[-3000:]
+                with open(LOG_FILE, "w", encoding="utf-8") as f:
+                    f.writelines(keep)
+            with open(LOG_FILE, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
+
+
+def read_log(hours=24):
+    import json as _j
+    cutoff = time.time() - hours * 3600
+    rows = []
+    try:
+        with open(LOG_FILE, encoding="utf-8") as f:
+            for ln in f.readlines()[-5000:]:
+                try:
+                    r = _j.loads(ln)
+                except ValueError:
+                    continue
+                if r.get("t", 0) >= cutoff:
+                    rows.append(r)
+    except OSError:
+        pass
+    return rows
+
+
+def user_quota_ok(key):
+    """Counts answers per visitor (account or address) per day."""
+    import json as _j
+    day = time.strftime("%Y-%m-%d", time.gmtime())
+    path = os.path.join(DATA_DIR, "user_usage.json")
+    with _quota_lock:
+        try:
+            with open(path, encoding="utf-8") as f:
+                d = _j.load(f)
+        except (OSError, ValueError):
+            d = {}
+        if d.get("day") != day:
+            d = {"day": day, "users": {}}
+        n = d["users"].get(key, 0)
+        if n >= USER_DAY_LIMIT:
+            return False
+        d["users"][key] = n + 1
+        if len(d["users"]) > 20000:
+            d["users"] = {}
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                _j.dump(d, f)
+        except OSError:
+            pass
+        return True
+
+
+import ipaddress as _ipaddr
+import socket as _socket
+from urllib.parse import urlparse as _urlparse
+
+
+def _public_host(host):
+    """True only if every address of the host is public (blocks private and local networks)."""
+    try:
+        infos = _socket.getaddrinfo(host, None)
+    except OSError:
+        return False
+    for info in infos:
+        ip = _ipaddr.ip_address(info[4][0])
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+            return False
+    return True
+
+
+async def read_page(url):
+    """Fetches a public web page and returns its title and readable text (max 6000 characters)."""
+    import re as _re
+    import html as _h
+    p = _urlparse(url.strip())
+    if p.scheme not in ("http", "https") or not p.hostname:
+        return None
+    if not await asyncio.to_thread(_public_host, p.hostname):
+        return None
+    import httpx
+    try:
+        async with httpx.AsyncClient(timeout=12, follow_redirects=False) as c:
+            r = await c.get(url.strip(), headers={"User-Agent": "Mozilla/5.0 (compatible; OphisReader/1.0)"})
+    except Exception:
+        return None
+    if r.status_code != 200 or "text" not in r.headers.get("content-type", "") or len(r.content) > 1_500_000:
+        return None
+    body = r.text
+    t = _re.search(r"<title[^>]*>(.*?)</title>", body, _re.I | _re.S)
+    title = _h.unescape(t.group(1)).strip()[:200] if t else p.hostname
+    body = _re.sub(r"(?is)<(script|style|noscript|svg|head)[^>]*>.*?</\1>", " ", body)
+    text = _h.unescape(_re.sub(r"<[^>]+>", " ", body))
+    text = _re.sub(r"\s+", " ", text).strip()[:6000]
+    return {"title": title, "text": text, "url": url.strip()}
+
+
+def first_url(text):
+    import re as _re
+    mt = _re.search(r"https?://[^\s)\]>\"']+", text or "")
+    return mt.group(0) if mt else None
+
+
+async def visitor_key(http_request, ip):
+    token = bearer(http_request)
+    if token:
+        try:
+            user = await db(store().user_for_token, token)
+            if user:
+                return "u" + str(user[0])
+        except Exception:
+            pass
+    return "ip:" + ip
+
+
+async def with_link_text(req):
+    """If the message contains a web link, read that page and give its text to the model as an attachment."""
+    if req.extra is not None:
+        return req
+    url = first_url(req.text)
+    if not url:
+        return req
+    page = await read_page(url)
+    if page is None:
+        return req
+    req.extra = {"name": (page["title"] or "page")[:80] + ".txt", "text": "Web page " + page["url"] + "\n" + page["text"]}
+    return req
+
+
+@app.get("/api/admin/stats")
+async def admin_stats(http_request: Request):
+    """Admin only: set ADMIN_EMAIL in Gerdoo to your login email."""
+    uid, username = await auth_user(http_request)
+    if not ADMIN_EMAIL or username.lower() != ADMIN_EMAIL:
+        raise HTTPException(status_code=404, detail="Not found.")
+    rows = read_log(24)
+    reports = 0
+    try:
+        with open(REPORT_FILE, encoding="utf-8") as f:
+            reports = sum(1 for _ in f)
+    except OSError:
+        pass
+    answers = [r for r in rows if r.get("kind") == "answer"]
+    errors = [r for r in rows if r.get("kind") == "error"]
+    models = {}
+    for r in answers:
+        k = r.get("model") or "default"
+        models[k] = models.get(k, 0) + 1
+    counts = await db(store().counts)
+    budget = {}
+    try:
+        import json as _j
+        with open(os.path.join(DATA_DIR, "chat_usage.json"), encoding="utf-8") as f:
+            budget = _j.load(f)
+    except (OSError, ValueError):
+        pass
+    timed = [r.get("ms", 0) for r in answers if r.get("ms")]
+    return {"accounts": counts, "answers_24h": len(answers), "errors_24h": len(errors),
+            "avg_ms": int(sum(timed) / len(timed)) if timed else 0, "models_24h": models,
+            "site_answers_today": budget.get("answers", 0), "site_daily_cap": CHAT_DAY_CAP, "reports": reports,
+            "last_errors": [{"t": e.get("t"), "where": e.get("where", "")} for e in errors[-5:]]}
+
+
+class WebRead(BaseModel):
+    url: str = Field(max_length=2000)
+
+
+@app.post("/api/web/read")
+async def web_read(req: WebRead, http_request: Request):
+    await auth_user(http_request)
+    page = await read_page(req.url)
+    if page is None:
+        raise HTTPException(status_code=400, detail="This page could not be read (it may be private, blocked or not a web page).")
+    return page
+
+
+
+# ---------------------------------------------------------------------------
+# Daily backups, problem reports, admin user list, weather
+# ---------------------------------------------------------------------------
+BACKUP_DIR = os.path.join(DATA_DIR, "backups")
+BACKUP_KEEP = int(os.getenv("BACKUP_KEEP", "7"))
+
+
+def make_backup():
+    """Copies the database with SQLite's own backup, keeps the newest copies only."""
+    import sqlite3 as _s
+    src_path = os.path.join(DATA_DIR, "ophis.db")
+    if not os.path.exists(src_path):
+        return None
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    name = "ophis-" + time.strftime("%Y%m%d-%H%M", time.gmtime()) + ".db"
+    dst_path = os.path.join(BACKUP_DIR, name)
+    src, dst = _s.connect(src_path), _s.connect(dst_path)
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+    files = sorted(f for f in os.listdir(BACKUP_DIR) if f.startswith("ophis-") and f.endswith(".db"))
+    for old in files[:-BACKUP_KEEP]:
+        try:
+            os.remove(os.path.join(BACKUP_DIR, old))
+        except OSError:
+            pass
+    return name
+
+
+async def backup_forever():
+    while True:
+        try:
+            await asyncio.to_thread(make_backup)
+        except Exception:
+            pass
+        await asyncio.sleep(24 * 3600)
+
+
+REPORT_FILE = os.path.join(DATA_DIR, "reports.jsonl")
+
+
+class ReportIn(BaseModel):
+    text: str = Field(min_length=3, max_length=500)
+
+
+@app.post("/api/report")
+async def report_problem(req: ReportIn, http_request: Request):
+    import json as _j
+    key = await visitor_key(http_request, client_ip(http_request))
+    if not user_quota_ok("report:" + key):  # the same limit as answers, separately counted
+        return JSONResponse(status_code=429, content={"detail": "You sent too many reports today."})
+    try:
+        with open(REPORT_FILE, "a", encoding="utf-8") as f:
+            f.write(_j.dumps({"t": int(time.time()), "text": req.text.strip()}, ensure_ascii=False) + "\n")
+    except OSError:
+        raise HTTPException(status_code=503, detail="Reports are not available right now.")
+    return {"ok": True}
+
+
+@app.get("/api/admin/users")
+async def admin_users(http_request: Request):
+    uid, username = await auth_user(http_request)
+    if not ADMIN_EMAIL or username.lower() != ADMIN_EMAIL:
+        raise HTTPException(status_code=404, detail="Not found.")
+    return {"users": await db(store().list_users, 50)}
+
+
+@app.get("/api/weather")
+async def weather(city: str, http_request: Request):
+    """Current weather and tomorrow's range for a city name (public weather service, no key)."""
+    await auth_user(http_request)
+    name = (city or "").strip()[:80]
+    if len(name) < 2:
+        raise HTTPException(status_code=400, detail="Enter a city name.")
+    import httpx
+    async with httpx.AsyncClient(timeout=10) as c:
+        g = await c.get("https://geocoding-api.open-meteo.com/v1/search", params={"name": name, "count": 1})
+        found = (g.json() or {}).get("results") or []
+        if not found:
+            raise HTTPException(status_code=404, detail="City not found.")
+        place = found[0]
+        f = await c.get("https://api.open-meteo.com/v1/forecast", params={
+            "latitude": place["latitude"], "longitude": place["longitude"],
+            "current": "temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code",
+            "daily": "temperature_2m_max,temperature_2m_min", "timezone": "auto", "forecast_days": 2})
+        data = f.json()
+    cur = data.get("current", {})
+    daily = data.get("daily", {})
+    return {"city": place.get("name", name), "country": place.get("country", ""),
+            "temperature": cur.get("temperature_2m"), "feels_like": cur.get("apparent_temperature"),
+            "humidity": cur.get("relative_humidity_2m"), "wind": cur.get("wind_speed_10m"),
+            "code": cur.get("weather_code"),
+            "tomorrow_min": (daily.get("temperature_2m_min") or [None, None])[1:2] or [None],
+            "tomorrow_max": (daily.get("temperature_2m_max") or [None, None])[1:2] or [None]}
+
+
 def _reply_with_files(result, ip):
     """Turn [[FILE]] blocks in the answer into download links (files stay in memory only)."""
     text, _n = ophis_files.extract(str(result.get("reply", "")), ip)
@@ -450,6 +751,7 @@ def _ndjson(obj):
 
 def _finish_talk(ip, ai_ok, result):
     """Same accounting as /api/talk, for the streamed version. Returns the last event to send."""
+    log_event("answer", model="", ai=bool(result.get("ai_attempted")), stream=True)
     if result.get("ai_attempted"):
         t = time.time()
         if ai_ok:
@@ -465,6 +767,7 @@ async def talk_stream(req: TalkRequest, http_request: Request):
     """Like /api/talk, but the answer arrives as it is written (one JSON object per line)."""
     ip = http_request.client.host if http_request.client else "unknown"
     now = time.time()
+    req = await with_link_text(req)
     burst = talk_burst_blocked(ip, now)
     if burst:
         return limit_response("minute", burst, now)
@@ -473,6 +776,8 @@ async def talk_stream(req: TalkRequest, http_request: Request):
     ai_ok = peek_limits(ip, now) is None
     if ai_ok and not chat_budget_ok():
         return JSONResponse(status_code=503, content={"detail": "Ophis has reached its daily capacity. Please try again tomorrow."})
+    if ai_ok and not user_quota_ok(await visitor_key(http_request, ip)):
+        return JSONResponse(status_code=429, content={"detail": "You reached today's limit of answers. It resets tomorrow."})
     payload = {"text": req.text, "state": req.state, "extra": req.extra, "ai_allowed": ai_ok, "stream": True, "model": safe_model(req.model),
                "recall": await recall_for(http_request, req.text), "instructions": ((req.instructions or "")[:1500] + "\nAbout the user: " + (await profile_for(http_request)))[:3000]}
 
@@ -544,16 +849,16 @@ _SITE = Path(__file__).resolve().parent / "index.html"
 TTS_MODEL = os.getenv("TTS_MODEL", "gemini-3.8-flash-tts")
 TTS_VOICE = os.getenv("TTS_VOICE", "Kore")
 STT_MODEL = os.getenv("STT_MODEL", "whisper-1")
-DEFAULT_MODEL_NAME = os.getenv("GAPGPT_MODEL", "gpt-6-luna")
+DEFAULT_MODEL_NAME = MODEL
 IMAGE_MODEL = os.getenv("IMAGE_MODEL", "gpt-image-2")
 MAX_AUDIO_BYTES = 5_000_000
-ENHANCER = """You turn a user's image request (often in Persian) into one precise English prompt for an image model.
+ENHANCER = """You turn a user's image request (in any language) into one precise English prompt for an image model.
 Rules:
 - Keep every subject, count, color, position, style and constraint the user gave. Never drop or contradict one.
 - Fill only what is missing: composition, framing, lighting, materials, background, mood, level of detail.
 - If no style is given, choose the one that fits the request best (photo, illustration, 3D, logo, poster).
 - Text that must appear in the image stays in its original language and spelling, inside quotes. Add no other text.
-- Keep cultural details accurate (for example Iranian clothing or architecture when asked).
+- Keep cultural details accurate (for example traditional clothing or architecture when asked).
 Reply with the prompt only."""
 
 
@@ -991,13 +1296,13 @@ PAGE_TERMS = """<!doctype html><meta charset="utf-8"><meta name="viewport" conte
 <body style="font:16px/1.7 system-ui;max-width:720px;margin:32px auto;padding:0 18px"><h2>Terms of use</h2>
 <p>Ophis is a personal AI assistant. Answers are produced by AI and can be wrong; check important information yourself.</p>
 <p>Do not use Ophis for illegal activity, to harm others, or to send spam. The service may change, pause or end at any time.</p>
-<p>Ophis یک دستیار هوش مصنوعی است. پاسخ‌ها ممکن است اشتباه باشند؛ مطالب مهم را خودت بررسی کن. استفاده برای کار غیرقانونی یا آزار دیگران مجاز نیست.</p></body>"""
+</body>"""
 PAGE_PRIVACY = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Privacy</title>
 <body style="font:16px/1.7 system-ui;max-width:720px;margin:32px auto;padding:0 18px"><h2>Privacy</h2>
 <p>We store your email (your login), a salted hash of your password (never the password itself), your chats, your Ophis memory and your profile, only to run the service for you.</p>
 <p>Chat messages are sent to an AI provider to produce answers. Uploaded files are used only for the request. Generated files stay in memory for about 10 minutes.</p>
 <p>You can download all your chats, change your password, sign out everywhere and delete your account at any time from Settings.</p>
-<p>داده‌های تو (ایمیل، هش رمز، گفتگوها، حافظه و پروفایل) فقط برای ارائه‌ی سرویس نگه‌داری می‌شوند. می‌توانی همه‌ی گفتگوها را دانلود کنی یا حسابت را حذف کنی.</p></body>"""
+</body>"""
 
 
 @app.get("/terms", include_in_schema=False)
@@ -1014,7 +1319,7 @@ async def privacy():
 async def maintenance_mode(request, call_next):
     """Set MAINTENANCE=1 on the server to show a 'back soon' page instead of the app."""
     if os.getenv("MAINTENANCE", "") == "1" and not request.url.path.startswith("/api/"):
-        return Response(content="<!doctype html><meta charset=utf-8><title>Ophis</title><body style='font:17px system-ui;text-align:center;padding:60px 20px'>Ophis is being updated. We will be back very soon.<br>Ophis در حال به‌روزرسانی است و به‌زودی برمی‌گردد.</body>",
+        return Response(content="<!doctype html><meta charset=utf-8><title>Ophis</title><body style='font:17px system-ui;text-align:center;padding:60px 20px'>Ophis is being updated. We will be back very soon.<br>Ophis is being updated. We will be back soon.</body>",
                         media_type="text/html; charset=utf-8", status_code=503)
     return await call_next(request)
 
@@ -1022,6 +1327,7 @@ async def maintenance_mode(request, call_next):
 @app.exception_handler(Exception)
 async def unexpected_error(request, exc):
     """A clear message instead of a crash page, for any unexpected error."""
+    log_event("error", where=str(request.url.path))
     return JSONResponse(status_code=500, content={"detail": "Something went wrong on the server. Please try again in a moment."})
 
 

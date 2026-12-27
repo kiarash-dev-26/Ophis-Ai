@@ -61,7 +61,7 @@ PER_DAY = 20  # files per visitor per day
 MAX_STORED = 200  # files kept in memory at once
 
 MARK = re.compile(r"\[\[FILE:([A-Za-z0-9_\-]{1,60})\.([a-z]{2,4})\]\]\s*\n?(.*?)\[\[/FILE\]\]", re.S)
-HINT = re.compile(r"فایل|دانلود|file|download|docx|pdf|xlsx|excel|pptx|powerpoint|csv|word|ورد|اکسل|پاورپوینت|کد|اسکریپت|script|code|python|پایتون|\\.py|ファイル|ダウンロード|コード", re.I)
+HINT = re.compile(r"فایل|دانلود|file|download|docx|pdf|xlsx|excel|pptx|powerpoint|csv|word|ورد|اکسل|پاورپوینت|code|script|python|پایتون|کد|اسکریپت|\\.py|ファイル|ダウンロード|コード|スクリプト|エクセル|パワーポイント", re.I)
 INSTRUCTION = (
     "If the user asks for a downloadable file, write the complete file content between markers "
     "exactly like this: [[FILE:name.ext]] then the content, then [[/FILE]]. Use one of: "
@@ -133,7 +133,7 @@ _FONT_OK = None
 
 
 def _register_font():
-    """Registers a font that has Persian letters. Returns its name, or None if the file is missing."""
+    """Registers a font that can show non-Latin letters. Returns its name, or None if the file is missing."""
     global _FONT_OK
     if _FONT_OK is None:
         try:
@@ -150,7 +150,7 @@ def _register_font():
 
 
 def _shape(line):
-    """Joins Persian letters correctly and puts right-to-left text in the right order (if the helper libraries exist)."""
+    """Joins Arabic-script letters correctly and puts right-to-left text in the right order (if the helper libraries exist)."""
     try:
         import arabic_reshaper
         from bidi.algorithm import get_display

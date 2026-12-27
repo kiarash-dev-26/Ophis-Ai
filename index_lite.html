@@ -493,8 +493,8 @@ aside .item{padding:9px 6px;font-size:15px}
 <div class="line"><span>Language</span><div class="langs"><button type="button" data-l="en">English</button><button type="button" data-l="ja">日本語</button></div></div></div>
 <small>Voice</small>
 <div class="group voice-settings">
-  <label class="voice-pref"><span>Speak</span><select id="vlang-in" aria-label="Speech recognition language"><option value="fa-IR">فارسی</option><option value="en-US" selected>English</option><option value="ja-JP">日本語</option></select></label>
-  <label class="voice-pref"><span>Voice</span><select id="vlang-out" aria-label="Spoken reply language"><option value="fa-IR">فارسی</option><option value="en-US" selected>English</option><option value="ja-JP">日本語</option></select></label>
+  <label class="voice-pref"><span>Speak</span><select id="vlang-in" aria-label="Speech recognition language"><option value="en-US" selected>English</option><option value="ja-JP">日本語</option></select></label>
+  <label class="voice-pref"><span>Voice</span><select id="vlang-out" aria-label="Spoken reply language"><option value="en-US" selected>English</option><option value="ja-JP">日本語</option></select></label>
 </div>
 </div></div>
 <div id="voice" role="dialog" aria-label="Voice conversation">
@@ -1249,6 +1249,146 @@ setInterval(async()=>{
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')refreshReminders()});
 setTimeout(refreshReminders,1500);setInterval(refreshReminders,60000);
 
+// ===== Calculator (48): exact arithmetic with a small safe parser, no eval =====
+function calcEval(src){
+  const s=String(src).replace(/\u066c|,/g,'').replace(/[×x]/g,'*').replace(/÷/g,'/').replace(/\u2212/g,'-').replace(/\s+/g,'');
+  if(!s||s.length>200)throw new Error('Enter a calculation.');
+  const tok=[];let i=0;
+  while(i<s.length){
+    const ch=s[i];
+    if(/[0-9.]/.test(ch)){let j=i;while(j<s.length&&/[0-9.]/.test(s[j]))j++;const n=Number(s.slice(i,j));if(!isFinite(n))throw new Error('Bad number.');tok.push({t:'n',v:n});i=j;continue}
+    if(/[a-z]/.test(ch)){let j=i;while(j<s.length&&/[a-z]/.test(s[j]))j++;tok.push({t:'f',v:s.slice(i,j)});i=j;continue}
+    if('+-*/^()%'.includes(ch)){tok.push({t:'o',v:ch});i++;continue}
+    throw new Error('Unknown symbol: '+ch);
+  }
+  let p=0;
+  const FN={sqrt:Math.sqrt,abs:Math.abs,round:Math.round,floor:Math.floor,ceil:Math.ceil,ln:Math.log,log:Math.log10};
+  const peek=()=>tok[p],take=()=>tok[p++];
+  function primary(){const t=take();if(!t)throw new Error('Incomplete expression.');
+    if(t.t==='n')return t.v;
+    if(t.t==='f'){if(!(t.v in FN))throw new Error('Unknown function: '+t.v);const nx=take();if(!nx||nx.v!=='(')throw new Error('Use brackets after '+t.v+'.');const v=expr();const cl=take();if(!cl||cl.v!==')')throw new Error('Missing ).');return FN[t.v](v)}
+    if(t.v==='('){const v=expr();const cl=take();if(!cl||cl.v!==')')throw new Error('Missing ).');return v}
+    if(t.v==='-')return -unary();
+    throw new Error('Unexpected '+t.v);}
+  function unary(){return primary()}
+  function power(){let b=unary();if(peek()&&peek().v==='^'){take();const e=power();return Math.pow(b,e)}return b}
+  function postfix(){let v=power();while(peek()&&peek().v==='%'){take();v=v/100}return v}
+  function term(){let v=postfix();while(peek()&&(peek().v==='*'||peek().v==='/')){const o=take().v;const r=postfix();if(o==='/'&&r===0)throw new Error('Division by zero.');v=o==='*'?v*r:v/r}return v}
+  function expr(){let v=term();while(peek()&&(peek().v==='+'||peek().v==='-')){const o=take().v;const r=term();v=o==='+'?v+r:v-r}return v}
+  const out=expr();if(p!==tok.length)throw new Error('Check the brackets.');
+  if(!isFinite(out))throw new Error('The result is not a number.');
+  return out;
+}
+function calculatorPanel(){
+  panel('Calculator',(card)=>{
+    const inp=document.createElement('input');inp.placeholder='e.g. (12.5 + 7.5) * 3 or sqrt(144)';inp.dir='ltr';
+    inp.style.cssText='width:100%;box-sizing:border-box;padding:14px;border-radius:14px;border:1px solid var(--line);background:var(--bg);color:var(--ink);font:inherit;font-size:17px';
+    const res=document.createElement('div');res.style.cssText='margin:14px 0 4px;font-size:28px;font-weight:600;direction:ltr;text-align:end;min-height:38px;word-break:break-all';
+    const err=document.createElement('div');err.style.cssText='color:var(--err);font-size:13px;min-height:18px';
+    const go=()=>{try{const v=calcEval(inp.value);res.textContent=Number.isInteger(v)?String(v):String(Math.round(v*1e10)/1e10);err.textContent=''}catch(e){res.textContent='';err.textContent=e.message}};
+    inp.addEventListener('input',go);inp.addEventListener('keydown',e=>{if(e.key==='Enter')go()});
+    card.append(inp,res,err);setTimeout(()=>inp.focus(),30);
+  });
+}
+// ===== Tasks (54): a simple to-do list that follows your account =====
+function tasksGet(){try{return JSON.parse(localStorage.getItem('ophis_tasks')||'[]')||[]}catch(e){return []}}
+function tasksSave(list){try{localStorage.setItem('ophis_tasks',JSON.stringify(list.slice(0,300)))}catch(e){}if(window.accSaveKv)window.accSaveKv('tasks',list)}
+function tasksPanel(){
+  panel('Tasks',(card)=>{
+    const add=document.createElement('div');add.style.cssText='display:flex;gap:8px;margin-bottom:12px';
+    const inp=document.createElement('input');inp.placeholder='New task';inp.maxLength=200;inp.dir='auto';
+    inp.style.cssText='flex:1;min-width:0;padding:12px;border-radius:12px;border:1px solid var(--line);background:var(--bg);color:var(--ink);font:inherit';
+    const b=pbtn('Add',true,()=>{const t=inp.value.trim();if(!t)return;const l=tasksGet();l.unshift({id:uid(),text:t,done:false});tasksSave(l);inp.value='';draw2()});
+    add.append(inp,b);card.append(add);
+    const list=document.createElement('div');card.append(list);
+    function draw2(){list.innerHTML='';const l=tasksGet();
+      if(!l.length){const e=document.createElement('p');e.style.cssText='color:var(--dim)';e.textContent='No tasks yet.';list.append(e)}
+      l.forEach(t=>{const r=document.createElement('div');r.style.cssText='display:flex;align-items:center;gap:10px;padding:10px 4px;border-bottom:1px solid var(--line)';
+        const cb=document.createElement('input');cb.type='checkbox';cb.checked=!!t.done;cb.onchange=()=>{const q=tasksGet();const x=q.find(z=>z.id===t.id);if(x)x.done=cb.checked;tasksSave(q);draw2()};
+        const s=document.createElement('span');s.style.cssText='flex:1;min-width:0;word-break:break-word;'+(t.done?'text-decoration:line-through;color:var(--dim)':'');s.textContent=t.text;
+        const d=document.createElement('button');d.type='button';d.textContent='✕';d.setAttribute('aria-label','Delete task');d.style.cssText='border:0;background:transparent;color:var(--dim);cursor:pointer';
+        d.onclick=()=>{tasksSave(tasksGet().filter(z=>z.id!==t.id));draw2()};
+        r.append(cb,s,d);list.append(r)})}
+    draw2();
+  });
+}
+
+
+// ===== Admin panel (only for the admin account) =====
+async function adminPanel(){
+  const r=await window.accApi('GET','/api/admin/stats');
+  if(!r.ok){note(r.status===404?'This page is for the administrator only.':'Please log in first.');return}
+  const d=r.j;
+  panel('Admin',(card)=>{
+    const rows=[['Accounts',d.accounts.users],['Chats',d.accounts.chats],['Signed-in devices',d.accounts.sessions],
+      ['Answers (24 h)',d.answers_24h],['Errors (24 h)',d.errors_24h],['Average answer time',d.avg_ms+' ms'],
+      ['Site answers today',d.site_answers_today+' / '+d.site_daily_cap]];
+    rows.forEach(([k,v])=>{const r2=document.createElement('div');r2.style.cssText='display:flex;justify-content:space-between;padding:10px 2px;border-bottom:1px solid var(--line)';
+      const a=document.createElement('span');a.textContent=k;const b=document.createElement('b');b.textContent=String(v);r2.append(a,b);card.append(r2)});
+    const mh=document.createElement('p');mh.style.cssText='margin:14px 0 6px;font-weight:600';mh.textContent='Models used (24 h)';card.append(mh);
+    const ms=Object.entries(d.models_24h||{});
+    if(!ms.length){const e=document.createElement('p');e.style.cssText='color:var(--dim);font-size:14px';e.textContent='No answers yet.';card.append(e)}
+    ms.forEach(([k,v])=>{const r3=document.createElement('div');r3.style.cssText='display:flex;justify-content:space-between;padding:6px 2px;font-size:14px';const a=document.createElement('span');a.textContent=k;const b=document.createElement('span');b.textContent=String(v);r3.append(a,b);card.append(r3)});
+    const rp=document.createElement('div');rp.style.cssText='display:flex;justify-content:space-between;padding:10px 2px;border-bottom:1px solid var(--line)';rp.innerHTML='<span>Problem reports</span><b>'+(d.reports||0)+'</b>';card.append(rp);
+    window.accApi('GET','/api/admin/users').then(u=>{if(!u.ok)return;const h2=document.createElement('p');h2.style.cssText='margin:14px 0 6px;font-weight:600';h2.textContent='Latest accounts';card.append(h2);u.j.users.slice(0,20).forEach(x=>{const p=document.createElement('p');p.style.cssText='margin:4px 0;font-size:13px';p.textContent=x.username+' · '+x.chats+' chat(s) · '+new Date(x.created*1000).toLocaleDateString();card.append(p)})});
+    const eh=document.createElement('p');eh.style.cssText='margin:14px 0 6px;font-weight:600';eh.textContent='Recent errors';card.append(eh);
+    if(!d.last_errors.length){const e=document.createElement('p');e.style.cssText='color:var(--dim);font-size:14px';e.textContent='None.';card.append(e)}
+    d.last_errors.forEach(e=>{const p=document.createElement('p');p.style.cssText='margin:4px 0;font-size:13px;color:var(--dim)';p.textContent=new Date(e.t*1000).toLocaleString()+' · '+e.where;card.append(p)});
+  });
+}
+
+// ===== Weather, reports, unit conversion, admin users =====
+function weatherPanel(){
+  panel('Weather',(card)=>{
+    const row=document.createElement('div');row.style.cssText='display:flex;gap:8px';
+    const inp=document.createElement('input');inp.placeholder='City name, e.g. Tokyo';inp.maxLength=80;
+    inp.style.cssText='flex:1;min-width:0;padding:12px;border-radius:12px;border:1px solid var(--line);background:var(--bg);color:var(--ink);font:inherit';
+    const out=document.createElement('div');out.style.cssText='margin-top:14px';
+    const go=async()=>{const c=inp.value.trim();if(c.length<2)return;out.textContent='...';const r=await window.accApi('GET','/api/weather?city='+encodeURIComponent(c));
+      if(!r.ok){out.textContent=(r.j&&r.j.detail)||'Could not get the weather.';return}
+      const d=r.j;out.innerHTML='';
+      const big=document.createElement('div');big.style.cssText='font-size:42px;font-weight:600';big.textContent=(d.temperature!=null?Math.round(d.temperature)+'°':'—');
+      const t=document.createElement('div');t.style.cssText='color:var(--dim);font-size:15px;margin-top:4px';t.textContent=d.city+(d.country?', '+d.country:'');
+      const f=document.createElement('div');f.style.cssText='margin-top:10px;font-size:14px;line-height:1.7';
+      f.textContent='Feels like '+(d.feels_like!=null?Math.round(d.feels_like)+'°':'—')+' · Humidity '+(d.humidity??'—')+'% · Wind '+(d.wind??'—')+' km/h';
+      const tm=document.createElement('div');tm.style.cssText='margin-top:6px;font-size:14px;color:var(--dim)';tm.textContent='Tomorrow: '+(d.tomorrow_min[0]!=null?Math.round(d.tomorrow_min[0])+'°':'—')+' to '+(d.tomorrow_max[0]!=null?Math.round(d.tomorrow_max[0])+'°':'—');
+      out.append(big,t,f,tm)};
+    const b=pbtn('Check',true,go);inp.addEventListener('keydown',e=>{if(e.key==='Enter')go()});
+    row.append(inp,b);card.append(row,out);setTimeout(()=>inp.focus(),30);
+  });
+}
+function reportPanel(){
+  panel('Report a problem',(card,close)=>{
+    const p=document.createElement('p');p.style.cssText='color:var(--dim);font-size:14px;margin:0 0 10px';p.textContent='Tell us what went wrong (up to 500 characters). Do not write passwords here.';card.append(p);
+    const ta=document.createElement('textarea');ta.maxLength=500;ta.rows=6;ta.dir='auto';
+    ta.style.cssText='width:100%;box-sizing:border-box;padding:12px;border-radius:14px;border:1px solid var(--line);background:var(--bg);color:var(--ink);font:inherit';
+    card.append(ta);const msg=document.createElement('p');msg.style.cssText='min-height:18px;color:var(--err);font-size:14px';card.append(msg);
+    const r=document.createElement('div');r.style.cssText='margin-top:8px';
+    r.append(pbtn('Send',true,async()=>{if(ta.value.trim().length<3){msg.textContent='Please write a little more.';return}
+      const res=await fetch('/api/report',{method:'POST',headers:Object.assign({'Content-Type':'application/json'},window.accAuthHeader?window.accAuthHeader():{}),body:JSON.stringify({text:ta.value.trim()})});
+      if(res.ok){close();note('Thank you. Your report was sent.')}else{let j={};try{j=await res.json()}catch(e){};msg.textContent=j.detail||'Could not send the report.'}}),pbtn('Cancel',false,close));
+    card.append(r);
+  });
+}
+const UNITS={length:{m:1,km:1000,cm:0.01,mm:0.001,mi:1609.344,ft:0.3048,in:0.0254,yd:0.9144},mass:{kg:1,g:0.001,mg:0.000001,lb:0.45359237,oz:0.028349523125,t:1000}};
+function convertValue(v,kind,from,to){
+  if(kind==='temperature'){const c=from==='C'?v:from==='F'?(v-32)*5/9:v-273.15;return to==='C'?c:to==='F'?c*9/5+32:c+273.15}
+  const t=UNITS[kind];return v*t[from]/t[to];
+}
+function convertPanel(){
+  panel('Unit converter',(card)=>{
+    const kinds={length:Object.keys(UNITS.length),mass:Object.keys(UNITS.mass),temperature:['C','F','K']};
+    const kindSel=document.createElement('select');Object.keys(kinds).forEach(k=>{const o=document.createElement('option');o.value=k;o.textContent=k;kindSel.append(o)});
+    const from=document.createElement('select'),to=document.createElement('select'),val=document.createElement('input');val.type='number';val.value='1';val.step='any';
+    [kindSel,from,to,val].forEach(e=>e.style.cssText='width:100%;box-sizing:border-box;padding:12px;border-radius:12px;border:1px solid var(--line);background:var(--bg);color:var(--ink);font:inherit;margin-top:8px');
+    const res=document.createElement('div');res.style.cssText='margin-top:14px;font-size:26px;font-weight:600;direction:ltr';
+    const fill=()=>{from.innerHTML='';to.innerHTML='';kinds[kindSel.value].forEach((u,i)=>{from.append(new Option(u,u));to.append(new Option(u,u));});to.selectedIndex=Math.min(1,kinds[kindSel.value].length-1)};
+    const calc=()=>{const v=parseFloat(val.value);if(isNaN(v)){res.textContent='';return}const r=convertValue(v,kindSel.value,from.value,to.value);res.textContent=(Math.round(r*1e8)/1e8)+' '+to.value};
+    kindSel.onchange=()=>{fill();calc()};from.onchange=calc;to.onchange=calc;val.oninput=calc;
+    fill();card.append(kindSel,val,from,to,res);calc();
+  });
+}
+
 (()=>{
   // The Ophis engine now runs on the server. This small adapter keeps the page's
   // memory (state) in the browser and sends it with every message.
@@ -1549,6 +1689,7 @@ setTimeout(refreshReminders,1500);setInterval(refreshReminders,60000);
     shareDialog(link);
   };
   window.accForm=formDialog;window.accNote=note;window.accApi=api;
+  window.accAuthHeader=()=>(ACC.token?{Authorization:'Bearer '+ACC.token}:{});
   // projects follow the account: the newest copy wins on every device
   window.accSaveProjects=async(p)=>{if(!ACC.token)return;const u=Date.now()/1000;try{localStorage.setItem('ophis_projects_upd',String(u))}catch(e){}await api('PUT','/api/kv/projects',{data:JSON.stringify(p),updated:u})};
   window.accPullProjects=async()=>{if(!ACC.token)return;const r=await api('GET','/api/kv/projects');if(!r.ok||!r.j.updated)return;let local=0;try{local=Number(localStorage.getItem('ophis_projects_upd')||0)}catch(e){}if(r.j.updated>local+0.5){try{localStorage.setItem('ophis_projects',r.j.data||'{}');localStorage.setItem('ophis_projects_upd',String(r.j.updated))}catch(e){}}};
@@ -1629,6 +1770,10 @@ function vFeat(w){
   const items=[['notes','Notes'],['goals','Goals'],['tasks','Tasks'],['plans','Plans'],['more','More'],['adv','Advanced'],['mm','Multimodal'],['auto','Automation']];
   const g=h('div',{className:'fgrid'},...items.map(([k,n])=>h('button',{type:'button',textContent:n,onclick:()=>show(k)})),
     h('button',{type:'button',textContent:'Projects',onclick:()=>projectsScreen()}),
+    h('button',{type:'button',textContent:'Calculator',onclick:()=>calculatorPanel()}),
+    h('button',{type:'button',textContent:'Report a problem',onclick:()=>reportPanel()}),
+    h('button',{type:'button',textContent:'Admin',onclick:()=>adminPanel()}),
+    h('button',{type:'button',textContent:'Tasks',onclick:()=>tasksPanel()}),
     h('button',{type:'button',textContent:'New project',onclick:()=>{if(typeof newProjectDialog==='function')newProjectDialog()}}),
     h('button',{type:'button',textContent:'New reminder',onclick:()=>{if(window.accReminder)window.accReminder()}}),
     h('button',{type:'button',textContent:'Settings',onclick:()=>{const x=document.getElementById('gear');if(x)x.click()}}));
@@ -1865,7 +2010,7 @@ function vAdv(w){
   loadPins();
 }
 function speechLangFor(t){
-  if(/[\u0600-\u06FF]/.test(t))return 'fa-IR';
+  if(/[\u3040-\u30ff\u4e00-\u9fff]/.test(t))return 'ja-JP';
   if(/[\u3040-\u30FF\u4E00-\u9FFF]/.test(t))return 'ja-JP';
   try{return voiceLangOut()}catch(e){return 'en-US'}
 }
@@ -2094,7 +2239,7 @@ function vMM(w){
   const ttsVoice=h('select',{onchange:e=>ttsSet('voice',e.target.value)},...['Kore','Aoede','Leda','Zephyr','Puck','Charon','Fenrir','Orus','Callirrhoe','Autonoe','Achernar','Sulafat'].map(v=>h('option',{value:v,textContent:v,selected:v===ttsGet('voice',TTS_DEF.voice)})));
   const sttBox=h('input',{type:'checkbox',checked:sttGet('on','1')==='1',onchange:e=>{sttSet('on',e.target.checked?'1':'0');WSTT.bad=false}});
   const sttModel=h('input',{value:sttGet('model',STT_DEF.model),style:'flex:1;min-width:0;padding:6px 10px;border:1px solid var(--line);border-radius:10px;background:var(--card)',onchange:e=>sttSet('model',e.target.value.trim()||STT_DEF.model)});
-  const ttsTest=h('button',{textContent:'Test natural voice',onclick:()=>speakText('Hello! This is my natural voice. سلام، من اینجا هستم تا باهات حرف بزنم.')});
+  const ttsTest=h('button',{textContent:'Test natural voice',onclick:()=>speakText('Hello! This is my natural voice. こんにちは、音声の確認です。')});
   const spk=h('input',{type:'checkbox',checked:localStorage.getItem('ophis_speak')==='1',onchange:e=>{try{localStorage.setItem('ophis_speak',e.target.checked?'1':'0')}catch(x){}if(!e.target.checked)stopSpeech()}});
   const SR=pickSR();
   const mic=h('button',{textContent:'Dictate a message',onclick:()=>{
@@ -2172,13 +2317,13 @@ $('imgmode').onclick=()=>{if(!IMG)startImg();show('images')};
 // ===== GPT Image 2 =====
 const IMG_API='https://api.gapgpt.ir/v1';   // change this if your key is from another provider
 const IMG_MODEL='gpt-image-2';
-const ENHANCER=`You turn a user's image request (often in Persian) into one precise English prompt for an image model.
+const ENHANCER=`You turn a user's image request (in any language, including Persian) into one precise English prompt for an image model.
 Rules:
 - Keep every subject, count, color, position, style and constraint the user gave. Never drop or contradict one.
 - Fill only what is missing: composition, framing, lighting, materials, background, mood, level of detail.
 - If no style is given, choose the one that fits the request best (photo, illustration, 3D, logo, poster).
 - Text that must appear in the image stays in its original language and spelling, inside quotes. Add no other text.
-- Keep cultural details accurate (for example Iranian clothing or architecture when asked).
+- Keep cultural details accurate (for example traditional clothing or architecture when asked).
 Reply with the prompt only.`;
 async function apiPost(path,body,ms){
   const isImg=path==='/images/generations';
@@ -2266,7 +2411,7 @@ async function sendImage(){
 // ===== Voice conversation (browser speech for now; swap vmListen/speakThen for real models later) =====
 let VM=null;
 // ===== Voice conversation: configurable browser speech (local-file friendly) =====
-const VOICE_LANGS={'fa-IR':'Persian','en-US':'English','ja-JP':'Japanese'};
+const VOICE_LANGS={'en-US':'English','ja-JP':'Japanese'};
 const voiceLangIn=()=>{try{return localStorage.getItem('ophis_voice_in')||'en-US'}catch(e){return 'en-US'}};
 const voiceLangOut=()=>{try{return localStorage.getItem('ophis_voice_out')||'en-US'}catch(e){return 'en-US'}};
 function voiceLangInit(){

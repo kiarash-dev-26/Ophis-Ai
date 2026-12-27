@@ -389,6 +389,17 @@ class Store:
             c.execute("INSERT INTO memory(user_id,data,updated) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET data=excluded.data, updated=excluded.updated",
                       (uid, text[:2000], time.time()))
 
+    def counts(self):
+        with self._conn() as c:
+            return {"users": c.execute("SELECT COUNT(*) FROM users").fetchone()[0],
+                    "chats": c.execute("SELECT COUNT(*) FROM chats").fetchone()[0],
+                    "sessions": c.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]}
+
+    def list_users(self, limit=50):
+        with self._conn() as c:
+            rows = c.execute("SELECT u.username, u.created, (SELECT COUNT(*) FROM chats h WHERE h.user_id=u.id) AS chats FROM users u ORDER BY u.created DESC LIMIT ?", (limit,)).fetchall()
+        return [dict(r) for r in rows]
+
     def recent_excerpts(self, uid, limit=3):
         """The latest chats of this account, with the start of each conversation (for 'what did we talk about before?')."""
         with self._conn() as c:
