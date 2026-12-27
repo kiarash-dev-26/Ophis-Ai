@@ -42,15 +42,13 @@ CORS_ORIGINS = [
 
 @asynccontextmanager
 async def lifespan(_app):
-    # Warm the engine in the background so the server itself starts immediately.
-    task = asyncio.create_task(start_pool())
-    backup_task = asyncio.create_task(backup_forever())
-    backup_task = asyncio.create_task(ophis_backup.backup_loop(os.path.join(DATA_DIR, "ophis.db"))) if ophis_backup else None
+    # Start the background jobs: warm engine, daily backups, reminder sender.
+    tasks = [asyncio.create_task(start_pool()), asyncio.create_task(backup_forever()), asyncio.create_task(push_loop())]
+    if ophis_backup is not None:
+        tasks.append(asyncio.create_task(ophis_backup.backup_loop(os.path.join(DATA_DIR, "ophis.db"))))
     yield
-    task.cancel()
-    backup_task.cancel()
-    if backup_task:
-        backup_task.cancel()
+    for t in tasks:
+        t.cancel()
     await stop_pool()
 
 
@@ -274,12 +272,20 @@ async def run_engine(payload):
     return result
 
 
+class HistoryItem(BaseModel):
+    role: str = Field(max_length=12)
+    content: str = Field(max_length=1500)
+
+
 class TalkRequest(BaseModel):
     text: str = Field(min_length=1, max_length=8000)
     state: str = Field(default="", max_length=3_000_000)
     extra: dict | None = None
     model: str = Field(default="", max_length=40)
     instructions: str = Field(default="", max_length=1500)
+    clientTime: str = Field(default="", max_length=80)
+    tz: str = Field(default="", max_length=60)
+    history: list[HistoryItem] = Field(default_factory=list, max_length=12)
 
 
 @app.get("/health")
@@ -383,7 +389,7 @@ async def talk(req: TalkRequest, http_request: Request):
     t0 = time.time()
     result = await run_engine(
         {"text": req.text, "state": req.state, "extra": req.extra, "ai_allowed": ai_ok, "model": safe_model(req.model),
-         "recall": await recall_for(http_request, req.text), "instructions": ((req.instructions or "")[:1500] + "\nAbout the user: " + (await profile_for(http_request)))[:3000]}
+         "recall": await recall_for(http_request, req.text), "history": [h.model_dump() for h in req.history if h.role in ("user", "assistant")], "instructions": ((req.instructions or "")[:1500] + "\nAbout the user: " + (await profile_for(http_request)) + "\n" + (await calendar_for_request(http_request)) + "\nCurrent local time of the user: " + (req.clientTime or "unknown") + " (time zone " + (req.tz or "unknown") + "). Use it for words like today, now, tomorrow and for reminders.")[:3600]}
     )
     if result.get("ai_attempted"):
         t = time.time()
@@ -427,11 +433,12 @@ async def recall_for(http_request, text):
         matched = await db(store().recall, user[0], words) if words else []
         if not explicit:
             # no pointer to the past: only a strong keyword match (2+ words) brings earlier chats in
-            return [{"title": r["title"], "snippet": r["snippet"]} for r in matched if r["hits"] >= 2][:3]
+            return [{"title": r["title"], "snippet": r["snippet"]} for r in matched if r["hits"] >= 1][:3]
         seen = {r["id"] for r in matched}
         latest = await db(store().recent_excerpts, user[0], 5)
         rows = matched + [r for r in latest if r["id"] not in seen]
-        return [{"title": r["title"], "snippet": r["snippet"]} for r in rows][:5]
+        meaning = [r for r in await semantic_chats(user[0], text) if r["title"] not in {x["title"] for x in rows}]
+        return ([{"title": r["title"], "snippet": r["snippet"]} for r in meaning] + [{"title": r["title"], "snippet": r["snippet"]} for r in rows])[:5]
     except Exception:
         return []
 
@@ -698,7 +705,37 @@ async def admin_users(http_request: Request):
     uid, username = await auth_user(http_request)
     if not ADMIN_EMAIL or username.lower() != ADMIN_EMAIL:
         raise HTTPException(status_code=404, detail="Not found.")
-    return {"users": await db(store().list_users, 50)}
+    users = await db(store().list_users, 50)
+    for u in users:
+        u["suspended"] = await db(store().is_suspended, u["id"]) if u.get("id") else False
+    return {"users": users}
+
+
+class UserAction(BaseModel):
+    username: str = Field(max_length=254)
+    action: str = Field(max_length=12)
+
+
+@app.post("/api/admin/user-action")
+async def admin_user_action(req: UserAction, http_request: Request):
+    uid, username = await auth_user(http_request)
+    if not ADMIN_EMAIL or username.lower() != ADMIN_EMAIL:
+        raise HTTPException(status_code=404, detail="Not found.")
+    if req.username.lower() == ADMIN_EMAIL:
+        raise HTTPException(status_code=400, detail="You cannot change the administrator account.")
+    target = await db(store().user_by_email, req.username)
+    if target is None:
+        raise HTTPException(status_code=404, detail="Account not found.")
+    if req.action == "suspend":
+        await db(store().set_suspended, target[0], True)
+    elif req.action == "unsuspend":
+        await db(store().set_suspended, target[0], False)
+    elif req.action == "delete":
+        await db(store().delete_user_by_admin, target[0])
+    else:
+        raise HTTPException(status_code=400, detail="Unknown action.")
+    log_event("admin", action=req.action)
+    return {"ok": True}
 
 
 @app.get("/api/weather")
@@ -728,6 +765,73 @@ async def weather(city: str, http_request: Request):
             "code": cur.get("weather_code"),
             "tomorrow_min": (daily.get("temperature_2m_min") or [None, None])[1:2] or [None],
             "tomorrow_max": (daily.get("temperature_2m_max") or [None, None])[1:2] or [None]}
+
+
+# ---------------------------------------------------------------------------
+# Meaning-based search over your chats (embeddings)
+# ---------------------------------------------------------------------------
+EMBED_MODEL = os.getenv("EMBED_MODEL", "text-embedding-3-small").strip()
+
+
+async def embed(texts):
+    """Returns one vector per text. Used to find chats by meaning, not only by words."""
+    r = await upstream_post("/embeddings", 30, json={"model": EMBED_MODEL, "input": [t[:6000] for t in texts]})
+    if r.status_code != 200:
+        raise RuntimeError("embedding failed")
+    return [d["embedding"] for d in sorted(r.json()["data"], key=lambda d: d["index"])]
+
+
+def cosine(a, b):
+    import math as _m
+    dot = sum(x * y for x, y in zip(a, b))
+    na = _m.sqrt(sum(x * x for x in a)) or 1.0
+    nb = _m.sqrt(sum(y * y for y in b)) or 1.0
+    return dot / (na * nb)
+
+
+def chat_text_for_index(title, data):
+    try:
+        msgs = json.loads(data).get("msgs", [])
+    except (ValueError, AttributeError):
+        msgs = []
+    parts = [str(title or "")] + [str(x.get("content", ""))[:800] for x in msgs if isinstance(x, dict) and x.get("role") == "user"]
+    return "\n".join(parts)[:6000]
+
+
+async def index_chat(uid, chat_id, title, data):
+    """Stores the meaning of a chat after it is saved. Failures are ignored (keyword search still works)."""
+    try:
+        text = chat_text_for_index(title, data)
+        if len(text.strip()) < 3:
+            return
+        vec = (await embed([text]))[0]
+        await db(store().put_vec, uid, chat_id, vec)
+    except Exception:
+        pass
+
+
+async def semantic_chats(uid, text, limit=3):
+    """The chats whose meaning is closest to this message (score 0.3 or more)."""
+    try:
+        qv = (await embed([text]))[0]
+        vecs = await db(store().all_vecs, uid)
+    except Exception:
+        return []
+    scored = sorted(((cosine(qv, v), cid) for cid, v in vecs), reverse=True)
+    out = []
+    for score, cid in scored[:limit * 2]:
+        if score < 0.3 or len(out) >= limit:
+            continue
+        ch = await db(store().get_chat, uid, cid)
+        if ch is None:
+            continue
+        try:
+            msgs = json.loads(ch["data"]).get("msgs", [])
+        except (ValueError, AttributeError):
+            msgs = []
+        snippet = "\n".join(f"{x.get('role', '')}: {str(x.get('content', ''))[:500]}" for x in msgs if isinstance(x, dict))[:900]
+        out.append({"title": ch["title"], "snippet": snippet, "hits": score})
+    return out
 
 
 def _reply_with_files(result, ip):
@@ -779,7 +883,7 @@ async def talk_stream(req: TalkRequest, http_request: Request):
     if ai_ok and not user_quota_ok(await visitor_key(http_request, ip)):
         return JSONResponse(status_code=429, content={"detail": "You reached today's limit of answers. It resets tomorrow."})
     payload = {"text": req.text, "state": req.state, "extra": req.extra, "ai_allowed": ai_ok, "stream": True, "model": safe_model(req.model),
-               "recall": await recall_for(http_request, req.text), "instructions": ((req.instructions or "")[:1500] + "\nAbout the user: " + (await profile_for(http_request)))[:3000]}
+               "recall": await recall_for(http_request, req.text), "history": [h.model_dump() for h in req.history if h.role in ("user", "assistant")], "instructions": ((req.instructions or "")[:1500] + "\nAbout the user: " + (await profile_for(http_request)) + "\n" + (await calendar_for_request(http_request)) + "\nCurrent local time of the user: " + (req.clientTime or "unknown") + " (time zone " + (req.tz or "unknown") + "). Use it for words like today, now, tomorrow and for reminders.")[:3600]}
 
     async def events():
         if not _workers:  # no warm worker yet: no live typing, but the answer still arrives
@@ -1015,12 +1119,16 @@ def _gc_jobs(now):
         del _jobs[k]
 
 
-async def _image_job(job_id, payload):
+async def _image_job(job_id, payload, edit=None):
     job = _jobs.get(job_id)
     if job is None:
         return
     try:
-        r = await upstream_post("/images/generations", 420, json=payload)
+        if edit is None:
+            r = await upstream_post("/images/generations", 420, json=payload)
+        else:  # the picture to change is sent as a file, with the instructions
+            r = await upstream_post("/images/edits", 420, files={"image": ("image.png", edit, "image/png")},
+                                    data={k: str(v) for k, v in payload.items() if v is not None})
         if r.status_code == 200:
             job["body"], job["status"] = r.content, "done"
         else:
@@ -1081,6 +1189,45 @@ async def image(req: ImageRequest, http_request: Request):
     _jobs[job_id] = {"ip": ip, "t": now, "status": "pending", "body": None, "err": None, "task": None}
     payload = {"model": IMAGE_MODEL, "prompt": req.prompt, "n": 1, "size": req.size, "quality": req.quality, "output_format": "png"}
     _jobs[job_id]["task"] = asyncio.create_task(_image_job(job_id, payload))
+    return {"id": job_id}
+
+
+class ImageEditIn(BaseModel):
+    prompt: str = Field(min_length=1, max_length=4000)
+    image: str = Field(max_length=9_000_000)  # the picture as a data: link (PNG or JPEG)
+    size: str = Field(default="auto", max_length=12)
+    quality: str = Field(default="auto", max_length=10)
+
+
+@app.post("/api/image-edit")
+async def image_edit(req: ImageEditIn, http_request: Request):
+    """Changes an uploaded picture following the instructions. Starts a job; poll /api/image/<id>."""
+    import base64 as _b
+    if not req.image.startswith("data:image/") or "," not in req.image:
+        raise HTTPException(status_code=400, detail="Attach a picture first.")
+    if not re.fullmatch(r"auto|\d{3,4}x\d{3,4}", req.size) or req.quality not in ("auto", "low", "medium", "high"):
+        raise HTTPException(status_code=400, detail="Unsupported size or quality.")
+    try:
+        raw = _b.b64decode(req.image.split(",", 1)[1], validate=True)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="The picture could not be read.")
+    if len(raw) > 6_000_000:
+        raise HTTPException(status_code=413, detail="The picture is too large (6 MB max).")
+    ip = http_request.client.host if http_request.client else "unknown"
+    now = time.time()
+    _gc_jobs(now)
+    pending = [v for v in _jobs.values() if v["status"] == "pending"]
+    if any(v["ip"] == ip for v in pending) or len(pending) >= IMAGE_MAX_PENDING:
+        return JSONResponse(status_code=409, content={"error": {"message": "An image is already being made. Please wait a moment."}})
+    blocked = media_gate("image", http_request)
+    if blocked:
+        return blocked
+    if not _month_images_allowed():
+        return JSONResponse(status_code=429, content={"error": "monthly_limit", "scope": "month", "retry_after": 3600, "reset_at": int(time.time()) + 3600})
+    job_id = secrets.token_urlsafe(12)
+    _jobs[job_id] = {"ip": ip, "t": now, "status": "pending", "body": None, "err": None, "task": None}
+    payload = {"model": IMAGE_MODEL, "prompt": req.prompt, "n": 1, "size": req.size, "quality": req.quality, "output_format": "png"}
+    _jobs[job_id]["task"] = asyncio.create_task(_image_job(job_id, payload, edit=raw))
     return {"id": job_id}
 
 
@@ -1162,9 +1309,19 @@ def client_ip(http_request):
     return http_request.client.host if http_request.client else "unknown"
 
 
+SESSION_COOKIE = "ophis_session"
+
+
 def bearer(http_request):
     h = http_request.headers.get("authorization", "")
-    return h[7:].strip() if h.lower().startswith("bearer ") else ""
+    if h.lower().startswith("bearer "):
+        return h[7:].strip()
+    return http_request.cookies.get(SESSION_COOKIE, "")
+
+
+def set_session_cookie(response, token):
+    """A long-lived, HTTP-only cookie: it keeps you signed in even if the page's storage is cleared."""
+    response.set_cookie(SESSION_COOKIE, token, max_age=365 * 86400, httponly=True, secure=True, samesite="lax", path="/")
 
 
 async def auth_user(http_request):
@@ -1172,6 +1329,8 @@ async def auth_user(http_request):
     user = await db(store().user_for_token, token) if token else None
     if not user:
         raise HTTPException(status_code=401, detail="Please log in.")
+    if await db(store().is_suspended, user[0]):
+        raise HTTPException(status_code=403, detail="This account is suspended.")
     return user  # (user id, username)
 
 
@@ -1195,7 +1354,7 @@ class StatePut(BaseModel):
 
 
 @app.post("/api/account/register")
-async def register(req: AccountRequest, http_request: Request):
+async def register(req: AccountRequest, http_request: Request, response: Response):
     ip, now = client_ip(http_request), time.time()
     wait = _reg_win.blocked(ip, REG_PER_HOUR, 3600, now)
     if wait:
@@ -1203,11 +1362,13 @@ async def register(req: AccountRequest, http_request: Request):
     _reg_win.add(ip, now)
     uid = await db(store().create_user, req.username, req.password)
     await send_verification(uid, req.username)
-    return {"token": await db(store().new_session, uid), "username": req.username}
+    token = await db(store().new_session, uid)
+    set_session_cookie(response, token)
+    return {"token": token, "username": req.username}
 
 
 @app.post("/api/account/login")
-async def login(req: AccountRequest, http_request: Request):
+async def login(req: AccountRequest, http_request: Request, response: Response):
     ip, now = client_ip(http_request), time.time()
     ukey = "u:" + req.username.lower()
     waits = [w for w in (_fail_win.blocked("ip:" + ip, 15, 900, now), _fail_win.blocked(ukey, 10, 900, now)) if w]
@@ -1218,14 +1379,18 @@ async def login(req: AccountRequest, http_request: Request):
         _fail_win.add("ip:" + ip, now)
         _fail_win.add(ukey, now)
         raise HTTPException(status_code=401, detail="Wrong email or password.")
+    if await db(store().is_suspended, uid):
+        raise HTTPException(status_code=403, detail="This account is suspended.")
     token = await db(store().new_session, uid)
     user = await db(store().user_for_token, token)
+    set_session_cookie(response, token)
     return {"token": token, "username": user[1]}
 
 
 @app.post("/api/account/logout")
-async def logout(http_request: Request):
+async def logout(http_request: Request, response: Response):
     await db(store().end_session, bearer(http_request))
+    response.delete_cookie(SESSION_COOKIE, path="/")
     return {"ok": True}
 
 
@@ -1245,8 +1410,8 @@ class ProfilePut(BaseModel):
 @app.post("/api/account/password")
 async def change_password(req: PasswordChange, http_request: Request):
     uid, username = await auth_user(http_request)
-    await db(store().change_password, uid, req.old, req.new)
-    token = await db(store().new_session, uid)  # this device stays signed in
+    token = bearer(http_request)
+    await db(store().change_password, uid, req.old, req.new, token)  # this device stays signed in with the same token
     return {"token": token, "username": username}
 
 
@@ -1334,7 +1499,9 @@ async def unexpected_error(request, exc):
 
 class ReminderNew(BaseModel):
     text: str = Field(max_length=300)
-    minutes: int = Field(ge=1, le=10080)
+    minutes: int = Field(default=0, ge=0, le=525600)
+    due: float | None = None  # unix time from the phone or laptop clock
+    repeat: str = Field(default="", max_length=10)
 
 
 @app.post("/api/chats/{chat_id}/share")
@@ -1371,7 +1538,8 @@ async def shared_page(token: str):
 @app.post("/api/reminders")
 async def reminder_add(req: ReminderNew, http_request: Request):
     uid, _ = await auth_user(http_request)
-    await db(store().add_reminder, uid, req.text, time.time() + req.minutes * 60)
+    due = req.due if req.due else time.time() + max(1, req.minutes) * 60
+    await db(store().add_reminder, uid, req.text, due, req.repeat or "")
     return {"ok": True}
 
 
@@ -1441,7 +1609,7 @@ class KvPut(BaseModel):
 
 @app.get("/api/kv/{key}")
 async def kv_get(key: str, http_request: Request):
-    if key not in ("projects", "tasks"):
+    if key not in ("projects", "tasks", "calendar"):
         raise HTTPException(status_code=404, detail="Not found.")
     uid, _ = await auth_user(http_request)
     return await db(store().get_kv, uid, key)
@@ -1449,7 +1617,7 @@ async def kv_get(key: str, http_request: Request):
 
 @app.put("/api/kv/{key}")
 async def kv_put(key: str, req: KvPut, http_request: Request):
-    if key not in ("projects", "tasks"):
+    if key not in ("projects", "tasks", "calendar"):
         raise HTTPException(status_code=404, detail="Not found.")
     uid, _ = await auth_user(http_request)
     await db(store().put_kv, uid, key, req.data, req.updated)
@@ -1620,7 +1788,229 @@ async def google_callback(code: str = "", state: str = "", error: str = ""):
     uid = await db(store().uid_for_email_login, data["email"])
     await db(store().mark_verified, uid)
     token = await db(store().new_session, uid)
-    return Response(status_code=302, headers={"Location": SITE_URL + "/?gtoken=" + token})
+    resp = Response(status_code=302, headers={"Location": SITE_URL + "/?gtoken=" + token})
+    set_session_cookie(resp, token)
+    return resp
+
+
+# ---------------------------------------------------------------------------
+# Reminders on the phone or laptop, even when Ophis is closed (Web Push)
+# ---------------------------------------------------------------------------
+VAPID_FILE = os.path.join(DATA_DIR, "vapid.json")
+PUSH_CONTACT = os.getenv("PUSH_CONTACT", "mailto:admin@example.com")
+_vapid_cache = {}
+
+
+def get_vapid():
+    """Creates the push keys once and keeps them on the data disk (no setup needed)."""
+    if _vapid_cache:
+        return _vapid_cache
+    import json as _j
+    try:
+        with open(VAPID_FILE, encoding="utf-8") as f:
+            _vapid_cache.update(_j.load(f))
+        return _vapid_cache
+    except (OSError, ValueError):
+        pass
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives import serialization
+    import base64 as _b
+    key = ec.generate_private_key(ec.SECP256R1())
+    pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()).decode()
+    pub = key.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+    data = {"private_pem": pem, "public": _b.urlsafe_b64encode(pub).decode().rstrip("=")}
+    try:
+        with open(VAPID_FILE, "w", encoding="utf-8") as f:
+            _j.dump(data, f)
+    except OSError:
+        pass
+    _vapid_cache.update(data)
+    return _vapid_cache
+
+
+def send_push(sub, payload):
+    """Sends one notification. Returns False if the subscription is gone and should be removed."""
+    import json as _j
+    from pywebpush import webpush, WebPushException
+    keys = get_vapid()
+    try:
+        webpush(subscription_info=sub, data=_j.dumps(payload, ensure_ascii=False), vapid_private_key=keys["private_pem"],
+                vapid_claims={"sub": PUSH_CONTACT}, ttl=3600)
+        return True
+    except WebPushException as exc:
+        status = getattr(getattr(exc, "response", None), "status_code", 0)
+        return status not in (404, 410)
+
+
+def send_due_reminders():
+    now = time.time()
+    for r in store().due_for_push(now):
+        for sub in store().push_subs(r["user_id"]):
+            if not send_push(sub, {"title": "Ophis reminder", "body": r["text"], "id": r["id"]}):
+                store().drop_push_sub(sub.get("endpoint", ""))
+        store().finish_reminder(r["id"], r["repeat"], r["due"])
+
+
+async def push_loop():
+    while True:
+        try:
+            await asyncio.to_thread(send_due_reminders)
+        except Exception:
+            pass
+        await asyncio.sleep(30)
+
+
+@app.get("/api/push/key")
+async def push_key():
+    return {"key": get_vapid()["public"]}
+
+
+class PushSubIn(BaseModel):
+    subscription: dict
+
+
+@app.post("/api/push/subscribe")
+async def push_subscribe(req: PushSubIn, http_request: Request):
+    uid, _ = await auth_user(http_request)
+    await db(store().save_push_sub, uid, req.subscription)
+    return {"ok": True}
+
+
+@app.get("/sw.js", include_in_schema=False)
+async def service_worker():
+    js = ("self.addEventListener('push',e=>{let d={title:'Ophis',body:'Reminder'};try{d=e.data.json()}catch(_){}"
+          "e.waitUntil(self.registration.showNotification(d.title||'Ophis',{body:d.body||'',tag:'ophis-'+(d.id||Date.now()),requireInteraction:true}))});"
+          "self.addEventListener('notificationclick',e=>{e.notification.close();e.waitUntil(clients.openWindow('/'))});")
+    return Response(content=js, media_type="application/javascript", headers={"Service-Worker-Allowed": "/", "Cache-Control": "no-cache"})
+
+
+@app.get("/api/chats/search")
+async def chats_search(q: str, http_request: Request):
+    """Finds your chats by meaning (not only by words)."""
+    uid, _ = await auth_user(http_request)
+    text = (q or "").strip()[:300]
+    if len(text) < 2:
+        return {"results": []}
+    try:
+        qv = (await embed([text]))[0]
+    except Exception:
+        return {"results": []}
+    hits = await db(store().search_vec_ids, uid, qv, 8)
+    out = []
+    for cid, score in hits:
+        ch = await db(store().get_chat, uid, cid)
+        if ch:
+            out.append({"id": cid, "title": ch["title"], "score": score})
+    return {"results": out}
+
+
+# ---------------------------------------------------------------------------
+# Calendar: your upcoming events, read from your calendar's private iCal link
+# ---------------------------------------------------------------------------
+_cal_cache = {}  # user id -> (time, text, url)
+
+
+def ics_events(raw, now_ts, days=7):
+    """Reads upcoming events from iCal text (a repeating event shows its first date)."""
+    import datetime as _dt
+    lines = []
+    for ln in raw.replace("\r\n ", "").replace("\r\n", "\n").split("\n"):
+        if ln.startswith((" ", "\t")) and lines:
+            lines[-1] += ln[1:]
+        else:
+            lines.append(ln)
+    evs, ev = [], None
+    for ln in lines:
+        if ln == "BEGIN:VEVENT":
+            ev = {}
+        elif ln == "END:VEVENT" and ev is not None:
+            evs.append(ev)
+            ev = None
+        elif ev is not None and ":" in ln:
+            key, val = ln.split(":", 1)
+            ev[key.split(";")[0]] = (val, key)
+    res, horizon = [], now_ts + days * 86400
+    for ev in evs:
+        if "DTSTART" not in ev:
+            continue
+        val, key = ev["DTSTART"]
+        try:
+            if "VALUE=DATE" in key or len(val) == 8:
+                start = _dt.datetime.strptime(val[:8], "%Y%m%d").replace(tzinfo=_dt.timezone.utc)
+            elif val.endswith("Z"):
+                start = _dt.datetime.strptime(val, "%Y%m%dT%H%M%SZ").replace(tzinfo=_dt.timezone.utc)
+            else:
+                start = _dt.datetime.strptime(val[:15], "%Y%m%dT%H%M%S").replace(tzinfo=_dt.timezone.utc)
+        except ValueError:
+            continue
+        ts = start.timestamp()
+        if now_ts - 3600 <= ts <= horizon:
+            title = str(ev.get("SUMMARY", ("(no title)", ""))[0]).replace("\\,", ",")[:120]
+            loc = str(ev.get("LOCATION", ("", ""))[0]).replace("\\,", ",")[:80]
+            res.append((ts, title, loc, "RRULE" in ev))
+    res.sort()
+    return res[:25]
+
+
+async def calendar_text_for(uid):
+    """Upcoming events for the model, cached for 10 minutes."""
+    row = await db(store().get_kv, uid, "calendar")
+    url = (row.get("data") or "").strip()
+    if not url:
+        return ""
+    cached = _cal_cache.get(uid)
+    if cached and time.time() - cached[0] < 600 and cached[2] == url:
+        return cached[1]
+    import httpx
+    try:
+        async with httpx.AsyncClient(timeout=12) as c:
+            r = await c.get(url)
+        if r.status_code != 200:
+            return ""
+        events = ics_events(r.text, time.time())
+    except Exception:
+        return ""
+    import datetime as _dt
+    lines = []
+    for ts, title, loc, rep in events:
+        when = _dt.datetime.fromtimestamp(ts, _dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        lines.append("- " + when + ": " + title + (" @ " + loc if loc else "") + (" (repeats)" if rep else ""))
+    text = ("Upcoming events in the user's calendar (next 7 days):\n" + "\n".join(lines)) if lines else "The user's calendar has no events in the next 7 days."
+    _cal_cache[uid] = (time.time(), text, url)
+    return text
+
+
+class CalendarIn(BaseModel):
+    url: str = Field(max_length=2000)
+
+
+@app.put("/api/calendar")
+async def calendar_set(req: CalendarIn, http_request: Request):
+    uid, _ = await auth_user(http_request)
+    u = req.url.strip()
+    if u and not u.startswith("https://"):
+        raise HTTPException(status_code=400, detail="Paste the secret iCal address (it starts with https://).")
+    await db(store().put_kv, uid, "calendar", u)
+    _cal_cache.pop(uid, None)
+    return {"ok": True}
+
+
+@app.get("/api/calendar")
+async def calendar_get(http_request: Request):
+    uid, _ = await auth_user(http_request)
+    row = await db(store().get_kv, uid, "calendar")
+    return {"set": bool((row.get("data") or "").strip())}
+
+
+async def calendar_for_request(http_request):
+    token = bearer(http_request)
+    if not token:
+        return ""
+    try:
+        user = await db(store().user_for_token, token)
+        return (await calendar_text_for(user[0])) if user else ""
+    except Exception:
+        return ""
 
 
 @app.get("/api/account/me")
@@ -1648,6 +2038,7 @@ async def chats_get(chat_id: str, http_request: Request):
 async def chats_put(chat_id: str, req: ChatPut, http_request: Request):
     uid, _ = await auth_user(http_request)
     await db(store().put_chat, uid, chat_id, req.title, req.data, req.updated)
+    asyncio.create_task(index_chat(uid, chat_id, req.title, req.data))
     return {"ok": True}
 
 

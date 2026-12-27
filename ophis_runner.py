@@ -315,6 +315,7 @@ def run_turn(req, emit=None):
     chosen = str(req.get("model") or "")
     recall = req.get("recall") if isinstance(req.get("recall"), list) else []
     instructions = str(req.get("instructions") or "").strip()[:1500]
+    history = [h for h in (req.get("history") or []) if isinstance(h, dict) and h.get("role") in ("user", "assistant")][-12:]
     if chosen not in ALLOWED_MODELS:
         chosen = ""
     fake = os.environ.get("OPHIS_TEST_FAKE_AI")  # used only by automated tests
@@ -329,6 +330,17 @@ def run_turn(req, emit=None):
             if not ai_allowed:
                 raise urllib.error.URLError("rate limited")
             body = data if data is not None else (None if isinstance(r, str) else r.data)
+            if body and not fake and history:
+                try:  # short-term memory: the last messages of this chat come before the new one
+                    pl = json.loads(body.decode("utf-8") if isinstance(body, bytes) else body)
+                    last = [x for x in pl.get("messages", []) if isinstance(x, dict) and x.get("role") == "user"]
+                    if last:
+                        idx = pl["messages"].index(last[-1])
+                        past = [{"role": h["role"], "content": str(h.get("content", ""))[:1500]} for h in history]
+                        pl["messages"][idx:idx] = past
+                        body = json.dumps(pl, ensure_ascii=False).encode("utf-8")
+                except Exception:
+                    pass
             if body and not fake and instructions:
                 try:
                     pl = json.loads(body.decode("utf-8") if isinstance(body, bytes) else body)

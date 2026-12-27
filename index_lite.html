@@ -280,7 +280,7 @@ body{font-family:system-ui,-apple-system,"Segoe UI",Roboto,"Vazirmatn","Noto San
 .vmbar #vmute[aria-pressed=true]{background:#cf4b62;color:#fff}
 @media(max-width:420px){#voice{padding-inline:16px}.voice-top{margin-bottom:4px}}
 
-.filecard{display:inline-flex;align-items:center;gap:12px;max-width:100%;padding:12px 14px;margin:6px 0;border:1px solid var(--line);border-radius:16px;background:var(--bg);color:var(--ink);text-decoration:none}.fc-ico{width:42px;height:42px;border-radius:10px;background:var(--eye);color:#fff;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;flex:0 0 auto}.fc-meta{display:flex;flex-direction:column;min-width:0}.fc-meta b{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.fc-meta small{color:var(--dim)}.fc-dl{margin-inline-start:auto;font-size:20px;color:var(--eye)}.filecard{border-radius:20px;box-shadow:0 1px 3px rgba(0,0,0,.07);min-width:240px;transition:background .15s}.filecard:hover{background:var(--line)}.fc-ico{font-size:12px;letter-spacing:.3px}.fc-meta small{font-size:12.5px}</style>
+.filecard{display:inline-flex;align-items:center;gap:12px;max-width:100%;padding:12px 14px;margin:6px 0;border:1px solid var(--line);border-radius:16px;background:var(--bg);color:var(--ink);text-decoration:none}.fc-ico{width:42px;height:42px;border-radius:10px;background:var(--eye);color:#fff;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;flex:0 0 auto}.fc-meta{display:flex;flex-direction:column;min-width:0}.fc-meta b{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.fc-meta small{color:var(--dim)}.fc-dl{margin-inline-start:auto;font-size:20px;color:var(--eye)}.filecard{border-radius:20px;box-shadow:0 1px 3px rgba(0,0,0,.07);min-width:240px;transition:background .15s}.filecard:hover{background:var(--line)}.fc-ico{font-size:12px;letter-spacing:.3px}.fc-meta small{font-size:12.5px}.thinkmsg{display:inline-flex;align-items:center;gap:2px;color:var(--dim);font-size:15px}.thinkmsg .dots{display:inline-flex;gap:3px;margin-inline-start:6px}.thinkmsg .dots i{width:5px;height:5px;border-radius:50%;background:var(--dim);animation:thinkdot 1.2s infinite ease-in-out}.thinkmsg .dots i:nth-child(2){animation-delay:.15s}.thinkmsg .dots i:nth-child(3){animation-delay:.3s}@keyframes thinkdot{0%,80%,100%{opacity:.25}40%{opacity:1}}</style>
 <style id="homecss">
 /* Mobile home screen: round header buttons, greeting in the middle, big pill composer, bottom tabs */
 #hvm,#tabs{display:none}
@@ -526,7 +526,16 @@ const chat=()=>S.chats.find(c=>c.id===S.cur);
 function newChat(){if(chat()&&!chat().msgs.length){show('chat');return}
   const c={id:uid(),title:'New chat',msgs:[]};S.chats.unshift(c);S.cur=c.id;save();draw();$('in').focus()}
 // search results: chat names first, then matching messages
+async function semanticInto(l,q){
+  if(!q||q.length<2||!window.accLoggedIn||!window.accLoggedIn())return;
+  const r=await window.accApi('GET','/api/chats/search?q='+encodeURIComponent(q));
+  if(!r.ok||!r.j.results||!r.j.results.length)return;
+  const hd=document.createElement('div');hd.className='lhead';hd.textContent='By meaning';l.append(hd);
+  r.j.results.forEach(x=>{const it=document.createElement('div');it.className='item';const sp=document.createElement('span');sp.textContent=x.title||'Chat';it.append(sp);
+    it.onclick=()=>{S.cur=x.id;save();$('side').classList.remove('open');draw();show('chat')};l.append(it)});
+}
 function searchList(l,q){
+  semanticInto(l,q);
   const add=(title,snippet,c,i)=>{
     const d=h('div',{className:'item hit'},h('span',{textContent:title,dir:'auto'}));
     if(snippet)d.append(h('small',{textContent:snippet,dir:'auto'}));
@@ -968,7 +977,7 @@ function makeTyper(p){
   const wake=()=>{if(!timer)timer=setInterval(tick,35)};
   return{
     add(d){target+=d;wake()},
-    reset(){target='';shown=0;p.innerHTML='<span class="spin">'+RING+'</span>'},
+    reset(){target='';shown=0;p.innerHTML=THINK_HTML},
     stop(){stopTimer();release()},
     finish(text){
       fast=true;
@@ -985,7 +994,7 @@ async function respond(c,um,file,old){
 }
 async function respond0(c,um,file,old){
   draw();busy=true;
-  const w=$('wrap'),p=document.createElement('div');p.className='m assistant';p.innerHTML='<span class="spin">'+RING+'</span>';w.append(p);$('msgs').scrollTop=$('msgs').scrollHeight;
+  const w=$('wrap'),p=document.createElement('div');p.className='m assistant';p.innerHTML=THINK_HTML;w.append(p);$('msgs').scrollTop=$('msgs').scrollHeight;
   let m,typer=null,SSp=null;
   try{
     if(!READY)throw new Error('The Python engine is not ready yet. Please wait a few seconds.');
@@ -1113,6 +1122,7 @@ document.addEventListener('focusin',e=>{if(e.target&&e.target.id==='vmin')vmMicO
 function pinstGet(){try{return localStorage.getItem('ophis_pinst')||''}catch(e){return ''}}
 function projects(){try{return JSON.parse(localStorage.getItem('ophis_projects')||'{}')||{}}catch(e){return {}}}
 function saveProjects(p){try{localStorage.setItem('ophis_projects',JSON.stringify(p));localStorage.setItem('ophis_projects_upd',String(Date.now()/1000))}catch(e){}if(window.accSaveProjects)window.accSaveProjects(p)}
+function recentHistory(text){try{const c=chat();let arr=(c?c.msgs:[]).filter(x=>x&&!x.err&&!x.img&&typeof x.content==='string'&&x.content);if(arr.length&&arr[arr.length-1].role==='user'&&arr[arr.length-1].content===text)arr=arr.slice(0,-1);return arr.slice(-12).map(x=>({role:x.role,content:String(x.content).slice(0,1500)}))}catch(e){return []}}
 function effInstr(){let t=pinstGet();const c=chat();if(c&&c.project){const p=projects()[c.project];if(p&&p.instructions)t=(t?t+'\n':'')+p.instructions}return t}
 function openPinst(){
   if(document.getElementById('pinstmodal'))return;
@@ -1228,6 +1238,8 @@ function reminderCard(d){
   x.onclick=()=>c.remove();c.append(ic,tx,x);document.body.append(c);setTimeout(()=>{if(c.isConnected)c.remove()},60000);
 }
 let REMINDERS=[];
+let refreshRem=null;
+refreshRem=()=>refreshReminders();
 async function refreshReminders(){
   if(!window.accLoggedIn||!window.accLoggedIn())return;
   const r=await window.accApi('GET','/api/reminders');if(r.ok){REMINDERS=r.j.reminders||[];drawReminders()}
@@ -1330,7 +1342,14 @@ async function adminPanel(){
     if(!ms.length){const e=document.createElement('p');e.style.cssText='color:var(--dim);font-size:14px';e.textContent='No answers yet.';card.append(e)}
     ms.forEach(([k,v])=>{const r3=document.createElement('div');r3.style.cssText='display:flex;justify-content:space-between;padding:6px 2px;font-size:14px';const a=document.createElement('span');a.textContent=k;const b=document.createElement('span');b.textContent=String(v);r3.append(a,b);card.append(r3)});
     const rp=document.createElement('div');rp.style.cssText='display:flex;justify-content:space-between;padding:10px 2px;border-bottom:1px solid var(--line)';rp.innerHTML='<span>Problem reports</span><b>'+(d.reports||0)+'</b>';card.append(rp);
-    window.accApi('GET','/api/admin/users').then(u=>{if(!u.ok)return;const h2=document.createElement('p');h2.style.cssText='margin:14px 0 6px;font-weight:600';h2.textContent='Latest accounts';card.append(h2);u.j.users.slice(0,20).forEach(x=>{const p=document.createElement('p');p.style.cssText='margin:4px 0;font-size:13px';p.textContent=x.username+' · '+x.chats+' chat(s) · '+new Date(x.created*1000).toLocaleDateString();card.append(p)})});
+    window.accApi('GET','/api/admin/users').then(u=>{if(!u.ok)return;const h2=document.createElement('p');h2.style.cssText='margin:14px 0 6px;font-weight:600';h2.textContent='Accounts';card.append(h2);
+      const act=async(username,action)=>{const r=await window.accApi('POST','/api/admin/user-action',{username:username,action:action});note(r.ok?'Done.':(r.j&&r.j.detail)||'Could not do that.');if(r.ok){close();adminPanel()}};
+      u.j.users.forEach(x=>{const row=document.createElement('div');row.style.cssText='padding:10px 2px;border-bottom:1px solid var(--line)';
+        const t=document.createElement('div');t.style.cssText='font-size:14px;word-break:break-all';t.textContent=x.username+(x.suspended?' (suspended)':'')+' · '+x.chats+' chats · '+new Date(x.created*1000).toLocaleDateString();row.append(t);
+        const b=document.createElement('div');b.style.cssText='margin-top:6px;display:flex;gap:6px;flex-wrap:wrap';
+        const mk=(lab,fn,danger)=>{const e=document.createElement('button');e.type='button';e.textContent=lab;e.style.cssText='border-radius:10px;padding:6px 10px;font:inherit;font-size:13px;cursor:pointer;background:transparent;border:1px solid '+(danger?'#b3261e;color:#b3261e':'var(--line);color:var(--ink)');e.onclick=fn;return e};
+        b.append(mk(x.suspended?'Unsuspend':'Suspend',()=>act(x.username,x.suspended?'unsuspend':'suspend')),mk('Delete',()=>{if(confirm('Delete '+x.username+' and all its data?'))act(x.username,'delete')},true));
+        row.append(b);card.append(row)});});
     const eh=document.createElement('p');eh.style.cssText='margin:14px 0 6px;font-weight:600';eh.textContent='Recent errors';card.append(eh);
     if(!d.last_errors.length){const e=document.createElement('p');e.style.cssText='color:var(--dim);font-size:14px';e.textContent='None.';card.append(e)}
     d.last_errors.forEach(e=>{const p=document.createElement('p');p.style.cssText='margin:4px 0;font-size:13px;color:var(--dim)';p.textContent=new Date(e.t*1000).toLocaleString()+' · '+e.where;card.append(p)});
@@ -1389,6 +1408,22 @@ function convertPanel(){
   });
 }
 
+
+// ---- Reminders on this device, even when Ophis is closed (Web Push) ----
+function urlB64ToBytes(b64){const pad='='.repeat((4-b64.length%4)%4);const raw=atob((b64+pad).replace(/-/g,'+').replace(/_/g,'/'));return Uint8Array.from([...raw].map(c=>c.charCodeAt(0)))}
+async function enableDeviceNotifications(){
+  if(!('serviceWorker' in navigator)||!('PushManager' in window)){note('This browser cannot show notifications in the background.');return}
+  const perm=await Notification.requestPermission();
+  if(perm!=='granted'){note('Notifications were not allowed.');return}
+  const reg=await navigator.serviceWorker.register('/sw.js');await navigator.serviceWorker.ready;
+  const k=await fetch('/api/push/key').then(r=>r.json());
+  let sub=await reg.pushManager.getSubscription();
+  if(!sub)sub=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:urlB64ToBytes(k.key)});
+  const r=await window.accApi('POST','/api/push/subscribe',{subscription:sub.toJSON()});
+  note(r.ok?'Notifications are on for this device.':'Could not turn notifications on.');
+}
+if('serviceWorker' in navigator){navigator.serviceWorker.register('/sw.js').catch(()=>{})}
+
 (()=>{
   // The Ophis engine now runs on the server. This small adapter keeps the page's
   // memory (state) in the browser and sends it with every message.
@@ -1404,7 +1439,7 @@ function convertPanel(){
     x.open('POST','/api/talk',false);
     x.setRequestHeader('Content-Type','application/json');
     let extra=null;try{extra=window.OPHIS_EXTRA?JSON.parse(window.OPHIS_EXTRA):null}catch(e){}
-    const body=JSON.stringify({text:String(text).split('/home/pyodide/').join(''),state:STATE,extra,model:pickedModel(),instructions:effInstr()});
+    const body=JSON.stringify({text:String(text).split('/home/pyodide/').join(''),state:STATE,extra,model:pickedModel(),instructions:effInstr(),history:recentHistory(text),clientTime:new Date().toString(),tz:(Intl.DateTimeFormat().resolvedOptions().timeZone||'')});
     try{x.send(body)}catch(e){return JSON.stringify({reply:'Could not reach the Ophis server. Please check your connection and try again.',state:STATE})}
     let j=null;try{j=JSON.parse(x.responseText)}catch(e){}
     if(x.status===429)return JSON.stringify({limit:j||{scope:'minute',reset_at:Math.floor(Date.now()/1000)+60},reply:'',state:''});
@@ -1416,7 +1451,7 @@ function convertPanel(){
   }
   async function talkStream(text,onDelta){
     let extra=null;try{extra=window.OPHIS_EXTRA?JSON.parse(window.OPHIS_EXTRA):null}catch(e){}
-    const body=JSON.stringify({text:String(text).split('/home/pyodide/').join(''),state:STATE,extra,model:pickedModel(),instructions:effInstr()});
+    const body=JSON.stringify({text:String(text).split('/home/pyodide/').join(''),state:STATE,extra,model:pickedModel(),instructions:effInstr(),history:recentHistory(text),clientTime:new Date().toString(),tz:(Intl.DateTimeFormat().resolvedOptions().timeZone||'')});
     let r,partial='';
     const ctl=new AbortController();if(STOPREQ)ctl.abort();window.OPHIS_STOP=()=>ctl.abort();
     const stopped=()=>({stopped:true,reply:partial,state:STATE});
@@ -1491,7 +1526,7 @@ function convertPanel(){
   }
   function refresh(){const b=document.getElementById('cfg');if(b&&b.firstElementChild)b.firstElementChild.textContent=ACC.token?('Account: '+ACC.user):'Log in or sign up'}
   async function api(method,path,body){
-    const h={};if(body!==undefined)h['Content-Type']='application/json';if(ACC.token)h.Authorization='Bearer '+ACC.token;
+    const h={};if(body!==undefined)h['Content-Type']='application/json';if(ACC.token&&ACC.token!=='cookie')h.Authorization='Bearer '+ACC.token;
     let r,j=null;
     try{r=await fetch(path,{method,headers:h,body:body===undefined?undefined:JSON.stringify(body)})}catch(e){return {ok:false,status:0,j:null}}
     try{j=await r.json()}catch(e){}
@@ -1656,10 +1691,12 @@ function convertPanel(){
       const mvB=btn('Move this chat to a project',false);mvB.onclick=()=>{close();formDialog('Move this chat','Leave the name empty to remove the chat from its project.',[{label:'Project name',type:'text',ac:'off'}],'Move',async([n],done)=>{const c=chat();if(!c)return 'Open a chat first.';const name=n.trim();if(name){const p=projects();if(!p[name]){p[name]={instructions:''};saveProjects(p)}c.project=name}else c.project='';save();done();note(name?'Moved to '+name+'.':'Removed from project.')})};
       const memB=btn('Update my memory from my chats',false);memB.onclick=async()=>{close();note('Reading your chats...');const r=await accountCall('POST','/api/memory/summarize');note(r.ok?'Memory updated.':errText(r))};
       const remB=btn('New reminder',false);remB.onclick=()=>{close();formDialog('New reminder','Ophis will remind you here when the time comes (keep this page open).',[{label:'What to remember',type:'text',ac:'off'},{label:'In how many minutes?',type:'text',ac:'off'}],'Set reminder',async([t,mi],done)=>{const m=parseInt(mi,10);if(!t.trim()||!(m>=1))return 'Enter the text and a number of minutes.';const r=await accountCall('POST','/api/reminders',{text:t.trim(),minutes:m});if(!r.ok)return errText(r);done();note('Reminder set for '+m+' minute(s).')})};
+      const nbB=btn('Turn on notifications on this device',false);nbB.onclick=()=>{close();enableDeviceNotifications()};
+      const calB=btn('Connect my calendar',false);calB.onclick=()=>{close();formDialog('Connect my calendar','In Google Calendar: Settings > your calendar > Integrate calendar > copy the "Secret address in iCal format" and paste it here. Ophis reads your next 7 days and uses them when you ask about your schedule. To remove it, leave the box empty.',[{label:'Secret iCal address (https://...)',type:'text',ac:'off'}],'Save',async([u],done)=>{const r=await accountCall('PUT','/api/calendar',{url:u.trim()});if(!r.ok)return errText(r);done();note(u.trim()?'Calendar connected.':'Calendar removed.')})};
       const legal=el('p','margin:12px 0 0;font-size:13px;color:var(--dim);text-align:center');
       const t=el('a','',"Terms");t.href='/terms';t.target='_blank';const pv=el('a','',"Privacy");pv.href='/privacy';pv.target='_blank';legal.append(t,' · ',pv);
       const cl=btn('Close',true);cl.onclick=close;
-      list.append(pr,pw,dl,shB,npB,mvB,memB,remB,lo,out,del);card.append(list,legal,el('div','height:10px'),cl);
+      list.append(pr,pw,dl,shB,npB,mvB,memB,remB,nbB,calB,lo,out,del);card.append(list,legal,el('div','height:10px'),cl);
     }else{
       const inp=(ph,type,ac)=>{const i=el('input','width:100%;padding:12px;border:1px solid var(--line);border-radius:12px;background:var(--bg);color:var(--ink);font:inherit;margin-top:10px;box-sizing:border-box');i.placeholder=ph;i.type=type;i.setAttribute('autocomplete',ac);i.setAttribute('autocapitalize','none');i.setAttribute('spellcheck','false');return i};
       card.append(el('b','font-size:18px;display:block','Log in or create an account'));
@@ -1697,18 +1734,19 @@ function convertPanel(){
     shareDialog(link);
   };
   window.accForm=formDialog;window.accNote=note;window.accApi=api;
-  window.accAuthHeader=()=>(ACC.token?{Authorization:'Bearer '+ACC.token}:{});
+  window.accAuthHeader=()=>(ACC.token&&ACC.token!=='cookie'?{Authorization:'Bearer '+ACC.token}:{});
   window.accSaveKv=async(k,v)=>{if(!ACC.token)return;const u=Date.now()/1000;try{localStorage.setItem('ophis_'+k+'_upd',String(u))}catch(e){}await api('PUT','/api/kv/'+k,{data:JSON.stringify(v),updated:u})};
   window.accPullKv=async(k,lsKey)=>{if(!ACC.token)return;const r=await api('GET','/api/kv/'+k);if(!r.ok||!r.j.updated)return;let local=0;try{local=Number(localStorage.getItem('ophis_'+k+'_upd')||0)}catch(e){}if(r.j.updated>local+0.5){try{localStorage.setItem(lsKey,r.j.data||'[]');localStorage.setItem('ophis_'+k+'_upd',String(r.j.updated))}catch(e){}}};
   // projects follow the account: the newest copy wins on every device
   window.accSaveProjects=async(p)=>{if(!ACC.token)return;const u=Date.now()/1000;try{localStorage.setItem('ophis_projects_upd',String(u))}catch(e){}await api('PUT','/api/kv/projects',{data:JSON.stringify(p),updated:u})};
   window.accPullProjects=async()=>{if(!ACC.token)return;const r=await api('GET','/api/kv/projects');if(!r.ok||!r.j.updated)return;let local=0;try{local=Number(localStorage.getItem('ophis_projects_upd')||0)}catch(e){}if(r.j.updated>local+0.5){try{localStorage.setItem('ophis_projects',r.j.data||'{}');localStorage.setItem('ophis_projects_upd',String(r.j.updated))}catch(e){}}};
   setInterval(()=>{if(ACC.token&&document.visibilityState==='visible'){window.accPullProjects();window.accPullKv('tasks','ophis_tasks')}},5000);
-  window.accReminder=()=>{if(!ACC.token){note('Log in to set reminders.');return}formDialog('New reminder','Ophis will remind you here when the time comes (keep this page open).',[{label:'What to remember',type:'text',ac:'off'},{label:'In how many minutes?',type:'text',ac:'off'}],'Set reminder',async([t,mi],done)=>{const m=parseInt(mi,10);if(!t.trim()||!(m>=1))return 'Enter the text and a number of minutes.';const r=await accountCall('POST','/api/reminders',{text:t.trim(),minutes:m});if(!r.ok)return errText(r);done();note('Reminder set for '+m+' minute(s).')})};
+  window.accReminder=()=>{if(!ACC.token){note('Log in to set reminders.');return}formDialog('New reminder','It will arrive on this phone or laptop, even when Ophis is closed (turn on notifications in Settings).',[{label:'What to remember',type:'text',ac:'off'},{label:'When (date and time)',type:'datetime-local',ac:'off'},{label:'Repeat: none, daily or weekly',type:'text',ac:'off'}],'Set reminder',async([t,when,rep],done)=>{const due=new Date(when).getTime()/1000;const rr=(rep||'').trim().toLowerCase();const repeat=rr.startsWith('d')?'daily':rr.startsWith('w')?'weekly':'';if(!t.trim())return 'Write what to remember.';if(!(due>Date.now()/1000+20))return 'Choose a time in the future.';const r=await accountCall('POST','/api/reminders',{text:t.trim(),due:due,repeat:repeat});if(!r.ok)return errText(r);done();refreshRem&&refreshRem();note('Reminder set'+(repeat?' ('+repeat+')':'')+'.')})};
 
   window.OphisAccount={submit,logout,pull,push,state:ACC,synced:()=>SYNCED};
   (()=>{const q=new URLSearchParams(location.search);const g=q.get('gtoken');if(g){try{localStorage.setItem('ophis_token',g)}catch(e){}ACC.token=g;history.replaceState(null,'',location.pathname);
     fetch('/api/account/me',{headers:{Authorization:'Bearer '+g}}).then(r=>r.ok?r.json():null).then(j=>{if(j&&j.username){ACC.user=j.username;try{localStorage.setItem('ophis_user',ACC.user)}catch(e){}refresh();note('Signed in as '+ACC.user+'.');loadSynced();loadUpd();setTimeout(async()=>{if(await pull())await push();await pullState()},300)}})}})();
+  if(!ACC.token){fetch('/api/account/me',{credentials:'same-origin'}).then(r=>r.ok?r.json():null).then(j=>{if(j&&j.username){ACC.token='cookie';ACC.user=j.username;try{localStorage.setItem('ophis_user',ACC.user)}catch(e){}refresh();loadSynced();loadUpd();setTimeout(async()=>{if(await pull())await push();await pullState()},300)}}).catch(()=>{})}
   refresh();
   if(ACC.token){loadSynced();loadUpd();setTimeout(async()=>{if(await pull())await push();await pullState()},400)}
   let polling=false;
@@ -2324,9 +2362,10 @@ function startImg(){
   $('in').focus();
 }
 function stopImg(){IMG=null;showImgChip()}
-$('imgmode').onclick=()=>{if(!IMG)startImg();show('images')};
+$('imgmode').onclick=()=>{if(IMG){IMG=null;try{localStorage.setItem('ophis_img_on','0')}catch(e){}showImgChip();return}startImg();try{localStorage.setItem('ophis_img_on','1')}catch(e){}showImgChip()};
 
 // ===== GPT Image 2 =====
+const THINK_HTML='<span class="thinkmsg">Thinking<span class="dots"><i></i><i></i><i></i></span></span>';
 const IMG_API='https://api.gapgpt.ir/v1';   // change this if your key is from another provider
 const IMG_MODEL='gpt-image-2';
 const ENHANCER=`You turn a user's image request (in any language, including Persian) into one precise English prompt for an image model.
@@ -2363,6 +2402,18 @@ async function apiPost(path,body,ms){
     throw e;
   }finally{clearTimeout(t)}
 }
+async function gptEdit(text,o,picture){
+  const st=await fetch('/api/image-edit',{method:'POST',headers:Object.assign({'Content-Type':'application/json'},window.accAuthHeader?window.accAuthHeader():{}),body:JSON.stringify({prompt:text,image:picture,size:o.size,quality:o.quality})}).then(async r=>{const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error((j.error&&j.error.message)||(j.detail)||'The picture could not be changed.');return j});
+  const j=await pollImageJob(st.id);
+  const d=j.data&&j.data[0];const url=d&&d.b64_json?'data:image/png;base64,'+d.b64_json:'';
+  if(!url)throw new Error('The server returned no picture.');
+  return {role:'assistant',content:'Here is your edited picture.',img:url,keep:url,path:'',prompt:text};
+}
+async function pollImageJob(id){
+  for(;;){await new Promise(r=>setTimeout(r,3000));const r=await fetch('/api/image/'+encodeURIComponent(id));
+    if(r.status===202)continue;const j=await r.json().catch(()=>({}));
+    if(!r.ok)throw new Error((j.error&&j.error.message)||'The picture could not be made.');return j}
+}
 async function gptImage(text,o){
   let prompt=text,note='';
   if(o.enhance==='on'){
@@ -2397,12 +2448,13 @@ async function sendImage(){
   const c=chat();c.msgs.push({role:'user',content:t,isimg:true});
   if(c.msgs.length===1)c.title=t.slice(0,40);
   $('in').value='';fit();draw();busy=true;
-  const w=$('wrap'),p=h('div',{className:'m assistant'});p.innerHTML='<span class="spin">'+RING+'</span>';w.append(p);$('msgs').scrollTop=$('msgs').scrollHeight;
+  const w=$('wrap'),p=h('div',{className:'m assistant'});p.innerHTML=THINK_HTML;w.append(p);$('msgs').scrollTop=$('msgs').scrollHeight;
   let m;
   try{
     await new Promise(r=>setTimeout(r,60));
     const o={...IMG};
-    if(o.backend==='gpt')m=await gptImage(t,o);
+    const srcPic=ATT&&ATT.image?ATT.image:null;if(srcPic){ATT=null;showAtt()}
+     if(o.backend==='gpt')m=srcPic?await gptEdit(t,o,srcPic):await gptImage(t,o);
     else{
     cmd('/image backend '+o.backend);
     const r=cmd('/image generate '+t);

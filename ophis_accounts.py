@@ -20,7 +20,7 @@ from contextlib import contextmanager
 
 EMAIL_RE = re.compile(r"[a-z0-9._%+-]{1,64}@[a-z0-9-]{1,63}(\.[a-z0-9-]{1,63})+")  # the account id is the email, in lower case
 CHAT_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
-SESSION_DAYS = 60
+SESSION_DAYS = 365
 MAX_SESSIONS_PER_USER = 10
 
 
@@ -108,12 +108,16 @@ class Store:
                 CREATE TABLE IF NOT EXISTS reminders(
                     id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, text TEXT NOT NULL,
                     due REAL NOT NULL, delivered INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS push_subs(
+                    endpoint TEXT PRIMARY KEY, user_id INTEGER NOT NULL, sub TEXT NOT NULL, created REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS memory(
                     user_id INTEGER PRIMARY KEY, data TEXT NOT NULL, updated REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS kv(
                     user_id INTEGER NOT NULL, k TEXT NOT NULL, data TEXT NOT NULL, updated REAL NOT NULL, PRIMARY KEY(user_id, k));
                 CREATE TABLE IF NOT EXISTS one_time(
                     token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL, kind TEXT NOT NULL, expires REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS chat_vec(
+                    user_id INTEGER NOT NULL, chat_id TEXT NOT NULL, vec TEXT NOT NULL, updated REAL NOT NULL, PRIMARY KEY(user_id, chat_id));
                 CREATE TABLE IF NOT EXISTS profile(
                     user_id INTEGER PRIMARY KEY, data TEXT NOT NULL, updated REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS tombstones(
@@ -122,6 +126,13 @@ class Store:
                     user_id INTEGER PRIMARY KEY, data TEXT NOT NULL, updated REAL NOT NULL);
                 """
             )
+            try:
+                c.execute("SELECT repeat FROM reminders LIMIT 1")
+            except sqlite3.OperationalError:
+                try:
+                    c.execute("ALTER TABLE reminders ADD COLUMN repeat TEXT NOT NULL DEFAULT ''")
+                except sqlite3.OperationalError:
+                    pass
 
     @contextmanager
     def _conn(self):
@@ -277,7 +288,7 @@ class Store:
         return out
 
     # ---- account settings ----
-    def change_password(self, uid, old, new):
+    def change_password(self, uid, old, new, keep_token=None):
         if not (8 <= len(new or "") <= 128):
             raise StoreError("invalid", "The new password must be 8 to 128 characters.")
         with self._conn() as c:
@@ -287,7 +298,7 @@ class Store:
         pw = hash_password(new)
         with self._lock, self._conn() as c:
             c.execute("UPDATE users SET pw=? WHERE id=?", (pw, uid))
-            c.execute("DELETE FROM sessions WHERE user_id=?", (uid,))  # signed out everywhere
+            # changing the password never signs anyone out; "Sign out everywhere" does that when you want it
 
     def logout_all(self, uid):
         with self._lock, self._conn() as c:
@@ -299,7 +310,7 @@ class Store:
         if row is None or not verify_password(password or "", row["pw"]):
             raise StoreError("invalid", "The password is wrong.")
         with self._lock, self._conn() as c:
-            for table in ("sessions", "chats", "tombstones", "state", "profile"):
+            for table in ("sessions", "chats", "tombstones", "state", "profile", "chat_vec"):
                 c.execute(f"DELETE FROM {table} WHERE user_id=?", (uid,))
             c.execute("DELETE FROM users WHERE id=?", (uid,))
 
@@ -353,15 +364,51 @@ class Store:
         return {"title": chat["title"], "messages": clean}
 
     # ---- reminders ----
-    def add_reminder(self, uid, text, due):
+    def add_reminder(self, uid, text, due, repeat=""):
         text = (text or "").strip()
         if not text or len(text) > 300:
             raise StoreError("invalid", "The reminder text must be 1 to 300 characters.")
+        if repeat not in ("", "daily", "weekly"):
+            raise StoreError("invalid", "Repeat must be none, daily or weekly.")
         with self._lock, self._conn() as c:
             n = c.execute("SELECT COUNT(*) FROM reminders WHERE user_id=? AND delivered=0", (uid,)).fetchone()[0]
             if n >= 50:
                 raise StoreError("quota", "You have too many open reminders.")
-            c.execute("INSERT INTO reminders(user_id,text,due) VALUES(?,?,?)", (uid, text, due))
+            c.execute("INSERT INTO reminders(user_id,text,due,repeat) VALUES(?,?,?,?)", (uid, text, due, repeat))
+
+    def due_for_push(self, now):
+        """Reminders whose time has come, for every account (used by the background sender)."""
+        with self._conn() as c:
+            return [dict(r) for r in c.execute("SELECT id,user_id,text,due,repeat FROM reminders WHERE delivered=0 AND due<=? LIMIT 200", (now,))]
+
+    def finish_reminder(self, rid, repeat, due):
+        """A repeating reminder moves to its next time; a one-time reminder is marked as done."""
+        step = {"daily": 86400, "weekly": 7 * 86400}.get(repeat or "")
+        with self._lock, self._conn() as c:
+            if step:
+                nxt = due + step
+                while nxt < time.time():
+                    nxt += step
+                c.execute("UPDATE reminders SET due=? WHERE id=?", (nxt, rid))
+            else:
+                c.execute("UPDATE reminders SET delivered=1 WHERE id=?", (rid,))
+
+    def save_push_sub(self, uid, sub):
+        import json as _j
+        ep = str(sub.get("endpoint", ""))
+        if not ep.startswith("https://") or len(ep) > 1000:
+            raise StoreError("invalid", "This notification subscription is not valid.")
+        with self._lock, self._conn() as c:
+            c.execute("INSERT OR REPLACE INTO push_subs(endpoint,user_id,sub,created) VALUES(?,?,?,?)", (ep, uid, _j.dumps(sub), time.time()))
+
+    def push_subs(self, uid):
+        import json as _j
+        with self._conn() as c:
+            return [_j.loads(r["sub"]) for r in c.execute("SELECT sub FROM push_subs WHERE user_id=?", (uid,))]
+
+    def drop_push_sub(self, endpoint):
+        with self._lock, self._conn() as c:
+            c.execute("DELETE FROM push_subs WHERE endpoint=?", (endpoint,))
 
     def list_reminders(self, uid):
         with self._conn() as c:
@@ -370,9 +417,16 @@ class Store:
     def due_reminders(self, uid, now):
         """Returns the reminders that are due now and marks them as delivered (so they show once)."""
         with self._lock, self._conn() as c:
-            rows = [dict(r) for r in c.execute("SELECT id,text,due FROM reminders WHERE user_id=? AND delivered=0 AND due<=?", (uid, now))]
+            rows = [dict(r) for r in c.execute("SELECT id,text,due,repeat FROM reminders WHERE user_id=? AND delivered=0 AND due<=?", (uid, now))]
             for r in rows:
-                c.execute("UPDATE reminders SET delivered=1 WHERE id=?", (r["id"],))
+                if r.get("repeat"):  # a repeating reminder moves on to its next time
+                    step = {"daily": 86400, "weekly": 7 * 86400}[r["repeat"]]
+                    nxt = r["due"] + step
+                    while nxt < now:
+                        nxt += step
+                    c.execute("UPDATE reminders SET due=? WHERE id=?", (nxt, r["id"]))
+                else:
+                    c.execute("UPDATE reminders SET delivered=1 WHERE id=?", (r["id"],))
             c.execute("DELETE FROM reminders WHERE user_id=? AND delivered=1 AND due<?", (uid, now - 7 * 86400))
         return rows
 
@@ -399,7 +453,7 @@ class Store:
 
     def list_users(self, limit=50):
         with self._conn() as c:
-            rows = c.execute("SELECT u.username, u.created, (SELECT COUNT(*) FROM chats h WHERE h.user_id=u.id) AS chats FROM users u ORDER BY u.created DESC LIMIT ?", (limit,)).fetchall()
+            rows = c.execute("SELECT u.id, u.username, u.created, (SELECT COUNT(*) FROM chats h WHERE h.user_id=u.id) AS chats FROM users u ORDER BY u.created DESC LIMIT ?", (limit,)).fetchall()
         return [dict(r) for r in rows]
 
     # ---- email links: verify the address, reset the password (the link works once) ----
@@ -450,6 +504,48 @@ class Store:
             return found[0]
         return self.create_user(email, secrets.token_urlsafe(24))
 
+    def put_vec(self, uid, chat_id, vec):
+        import json as _j
+        with self._lock, self._conn() as c:
+            c.execute("INSERT OR REPLACE INTO chat_vec(user_id,chat_id,vec,updated) VALUES(?,?,?,?)", (uid, chat_id, _j.dumps(vec), time.time()))
+
+    def all_vecs(self, uid, limit=400):
+        import json as _j
+        with self._conn() as c:
+            rows = c.execute("SELECT chat_id, vec FROM chat_vec WHERE user_id=? ORDER BY updated DESC LIMIT ?", (uid, limit)).fetchall()
+        return [(r["chat_id"], _j.loads(r["vec"])) for r in rows]
+
+    def set_suspended(self, uid, on):
+        with self._lock, self._conn() as c:
+            if on:
+                c.execute("INSERT OR REPLACE INTO one_time(token_hash,user_id,kind,expires) VALUES(?,?,?,?)", ("suspended:" + str(uid), uid, "suspended", 1e12))
+                c.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+            else:
+                c.execute("DELETE FROM one_time WHERE user_id=? AND kind='suspended'", (uid,))
+
+    def is_suspended(self, uid):
+        with self._conn() as c:
+            return c.execute("SELECT 1 FROM one_time WHERE user_id=? AND kind='suspended'", (uid,)).fetchone() is not None
+
+    def delete_user_by_admin(self, uid):
+        with self._lock, self._conn() as c:
+            for table in ("sessions", "chats", "tombstones", "state", "profile", "chat_vec", "one_time", "reminders", "push_subs", "memory", "kv", "shares"):
+                try:
+                    c.execute(f"DELETE FROM {table} WHERE user_id=?", (uid,))
+                except sqlite3.OperationalError:
+                    pass
+            c.execute("DELETE FROM users WHERE id=?", (uid,))
+
+    def search_vec_ids(self, uid, qv, limit=8):
+        import math as _m
+        scored = []
+        for cid, v in self.all_vecs(uid):
+            dot = sum(x * y for x, y in zip(qv, v))
+            n = (_m.sqrt(sum(x * x for x in qv)) or 1) * (_m.sqrt(sum(y * y for y in v)) or 1)
+            scored.append((dot / n, cid))
+        scored.sort(reverse=True)
+        return [(cid, round(s, 3)) for s, cid in scored[:limit] if s >= 0.25]
+
     def recent_excerpts(self, uid, limit=3):
         """The latest chats of this account, with the start of each conversation (for 'what did we talk about before?')."""
         with self._conn() as c:
@@ -477,6 +573,7 @@ class Store:
         """Deletes the chat and remembers that it was deleted, so every other device removes it too."""
         with self._lock, self._conn() as c:
             existed = c.execute("DELETE FROM chats WHERE user_id=? AND id=?", (uid, chat_id)).rowcount > 0
+            c.execute("DELETE FROM chat_vec WHERE user_id=? AND chat_id=?", (uid, chat_id))
             c.execute("INSERT OR REPLACE INTO tombstones(user_id,id,deleted) VALUES(?,?,?)", (uid, chat_id, time.time()))
             c.execute("DELETE FROM tombstones WHERE deleted < ?", (time.time() - 90 * 86400,))
             return existed
