@@ -1663,12 +1663,20 @@ function convertPanel(){
     }else{
       const inp=(ph,type,ac)=>{const i=el('input','width:100%;padding:12px;border:1px solid var(--line);border-radius:12px;background:var(--bg);color:var(--ink);font:inherit;margin-top:10px;box-sizing:border-box');i.placeholder=ph;i.type=type;i.setAttribute('autocomplete',ac);i.setAttribute('autocapitalize','none');i.setAttribute('spellcheck','false');return i};
       card.append(el('b','font-size:18px;display:block','Log in or create an account'));
+      const gb=el('button','display:flex;align-items:center;justify-content:center;gap:10px;width:100%;margin-top:14px;padding:12px;border-radius:12px;border:1px solid var(--line);background:#fff;color:#1f1f1f;font:inherit;font-size:15px;cursor:pointer;box-sizing:border-box','Continue with Google');gb.type='button';
+      gb.onclick=()=>{window.location.href='/api/auth/google/start'};card.append(gb);
+      card.append(el('p','margin:12px 0 0;color:var(--dim);font-size:12px;text-align:center','or use your email'));
       const u=inp('Email address','email','email'),p=inp('Password (8+ characters)','password','current-password');
       const msg=el('p','min-height:20px;margin:10px 0 0;color:var(--err);font-size:14px');msg.setAttribute('aria-live','polite');
       card.append(u,p,msg);
       const row=el('div','display:flex;gap:10px;margin-top:8px'),li=btn('Log in',true),su=btn('Create account',false);row.append(li,su);card.append(row);
       card.append(el('p','margin:12px 0 0;color:var(--dim);font-size:12.5px;line-height:1.5','Use your email address. If you forget your password it cannot be recovered yet.'));
       const npL=btn('New project',false);npL.style.marginTop='10px';npL.onclick=()=>{close();if(typeof newProjectDialog==='function')newProjectDialog()};card.append(npL);
+      const fg=el('button','background:transparent;border:0;color:var(--eye);font:inherit;font-size:14px;cursor:pointer;margin-top:10px;padding:4px;text-align:start','Forgot password?');fg.type='button';
+      fg.onclick=async()=>{const e=u.value.trim();if(!e){msg.style.color='var(--err)';msg.textContent='Enter your email above first.';return}
+        const r=await fetch('/api/account/forgot',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:e})}).catch(()=>null);
+        msg.style.color='var(--dim)';msg.textContent=r&&r.ok?'If this email has an account, a link has been sent.':'Please try again later.'};
+      card.append(fg);
       const cl=btn('Close',false);cl.style.marginTop='10px';cl.onclick=close;card.append(cl);
       const go=async mode=>{li.disabled=su.disabled=true;msg.style.color='var(--dim)';msg.textContent='Please wait...';
         const r=await submit(mode,u.value.trim(),p.value);li.disabled=su.disabled=false;
@@ -1690,13 +1698,17 @@ function convertPanel(){
   };
   window.accForm=formDialog;window.accNote=note;window.accApi=api;
   window.accAuthHeader=()=>(ACC.token?{Authorization:'Bearer '+ACC.token}:{});
+  window.accSaveKv=async(k,v)=>{if(!ACC.token)return;const u=Date.now()/1000;try{localStorage.setItem('ophis_'+k+'_upd',String(u))}catch(e){}await api('PUT','/api/kv/'+k,{data:JSON.stringify(v),updated:u})};
+  window.accPullKv=async(k,lsKey)=>{if(!ACC.token)return;const r=await api('GET','/api/kv/'+k);if(!r.ok||!r.j.updated)return;let local=0;try{local=Number(localStorage.getItem('ophis_'+k+'_upd')||0)}catch(e){}if(r.j.updated>local+0.5){try{localStorage.setItem(lsKey,r.j.data||'[]');localStorage.setItem('ophis_'+k+'_upd',String(r.j.updated))}catch(e){}}};
   // projects follow the account: the newest copy wins on every device
   window.accSaveProjects=async(p)=>{if(!ACC.token)return;const u=Date.now()/1000;try{localStorage.setItem('ophis_projects_upd',String(u))}catch(e){}await api('PUT','/api/kv/projects',{data:JSON.stringify(p),updated:u})};
   window.accPullProjects=async()=>{if(!ACC.token)return;const r=await api('GET','/api/kv/projects');if(!r.ok||!r.j.updated)return;let local=0;try{local=Number(localStorage.getItem('ophis_projects_upd')||0)}catch(e){}if(r.j.updated>local+0.5){try{localStorage.setItem('ophis_projects',r.j.data||'{}');localStorage.setItem('ophis_projects_upd',String(r.j.updated))}catch(e){}}};
-  setInterval(()=>{if(ACC.token&&document.visibilityState==='visible')window.accPullProjects()},5000);
+  setInterval(()=>{if(ACC.token&&document.visibilityState==='visible'){window.accPullProjects();window.accPullKv('tasks','ophis_tasks')}},5000);
   window.accReminder=()=>{if(!ACC.token){note('Log in to set reminders.');return}formDialog('New reminder','Ophis will remind you here when the time comes (keep this page open).',[{label:'What to remember',type:'text',ac:'off'},{label:'In how many minutes?',type:'text',ac:'off'}],'Set reminder',async([t,mi],done)=>{const m=parseInt(mi,10);if(!t.trim()||!(m>=1))return 'Enter the text and a number of minutes.';const r=await accountCall('POST','/api/reminders',{text:t.trim(),minutes:m});if(!r.ok)return errText(r);done();note('Reminder set for '+m+' minute(s).')})};
 
   window.OphisAccount={submit,logout,pull,push,state:ACC,synced:()=>SYNCED};
+  (()=>{const q=new URLSearchParams(location.search);const g=q.get('gtoken');if(g){try{localStorage.setItem('ophis_token',g)}catch(e){}ACC.token=g;history.replaceState(null,'',location.pathname);
+    fetch('/api/account/me',{headers:{Authorization:'Bearer '+g}}).then(r=>r.ok?r.json():null).then(j=>{if(j&&j.username){ACC.user=j.username;try{localStorage.setItem('ophis_user',ACC.user)}catch(e){}refresh();note('Signed in as '+ACC.user+'.');loadSynced();loadUpd();setTimeout(async()=>{if(await pull())await push();await pullState()},300)}})}})();
   refresh();
   if(ACC.token){loadSynced();loadUpd();setTimeout(async()=>{if(await pull())await push();await pullState()},400)}
   let polling=false;

@@ -112,6 +112,8 @@ class Store:
                     user_id INTEGER PRIMARY KEY, data TEXT NOT NULL, updated REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS kv(
                     user_id INTEGER NOT NULL, k TEXT NOT NULL, data TEXT NOT NULL, updated REAL NOT NULL, PRIMARY KEY(user_id, k));
+                CREATE TABLE IF NOT EXISTS one_time(
+                    token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL, kind TEXT NOT NULL, expires REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS profile(
                     user_id INTEGER PRIMARY KEY, data TEXT NOT NULL, updated REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS tombstones(
@@ -399,6 +401,54 @@ class Store:
         with self._conn() as c:
             rows = c.execute("SELECT u.username, u.created, (SELECT COUNT(*) FROM chats h WHERE h.user_id=u.id) AS chats FROM users u ORDER BY u.created DESC LIMIT ?", (limit,)).fetchall()
         return [dict(r) for r in rows]
+
+    # ---- email links: verify the address, reset the password (the link works once) ----
+    def make_link_token(self, uid, kind, minutes):
+        token = secrets.token_urlsafe(24)
+        with self._lock, self._conn() as c:
+            c.execute("DELETE FROM one_time WHERE user_id=? AND kind=?", (uid, kind))
+            c.execute("INSERT INTO one_time(token_hash,user_id,kind,expires) VALUES(?,?,?,?)",
+                      (_token_hash(token), uid, kind, time.time() + minutes * 60))
+        return token
+
+    def use_link_token(self, token, kind):
+        h = _token_hash(token or "")
+        with self._lock, self._conn() as c:
+            r = c.execute("SELECT user_id, expires FROM one_time WHERE token_hash=? AND kind=?", (h, kind)).fetchone()
+            c.execute("DELETE FROM one_time WHERE token_hash=?", (h,))
+        if r is None or r["expires"] < time.time():
+            return None
+        return r["user_id"]
+
+    def user_by_email(self, email):
+        with self._conn() as c:
+            r = c.execute("SELECT id, username FROM users WHERE username=?", ((email or "").strip().lower(),)).fetchone()
+        return (r["id"], r["username"]) if r else None
+
+    def set_password(self, uid, new):
+        if not (8 <= len(new or "") <= 128):
+            raise StoreError("invalid", "The new password must be 8 to 128 characters.")
+        pw = hash_password(new)
+        with self._lock, self._conn() as c:
+            c.execute("UPDATE users SET pw=? WHERE id=?", (pw, uid))
+            c.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+
+    def is_verified(self, uid):
+        with self._conn() as c:
+            return c.execute("SELECT 1 FROM one_time WHERE user_id=? AND kind='verified'", (uid,)).fetchone() is not None
+
+    def mark_verified(self, uid):
+        with self._lock, self._conn() as c:
+            c.execute("INSERT OR REPLACE INTO one_time(token_hash,user_id,kind,expires) VALUES(?,?,?,?)",
+                      ("verified:" + str(uid), uid, "verified", 1e12))
+
+    def uid_for_email_login(self, email):
+        """Finds the account for this email, or creates one (used by Google sign-in). Returns the user id."""
+        email = (email or "").strip().lower()
+        found = self.user_by_email(email)
+        if found:
+            return found[0]
+        return self.create_user(email, secrets.token_urlsafe(24))
 
     def recent_excerpts(self, uid, limit=3):
         """The latest chats of this account, with the start of each conversation (for 'what did we talk about before?')."""

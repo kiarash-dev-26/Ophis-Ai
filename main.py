@@ -1202,6 +1202,7 @@ async def register(req: AccountRequest, http_request: Request):
         return limit_response("register", wait, now)
     _reg_win.add(ip, now)
     uid = await db(store().create_user, req.username, req.password)
+    await send_verification(uid, req.username)
     return {"token": await db(store().new_session, uid), "username": req.username}
 
 
@@ -1440,7 +1441,7 @@ class KvPut(BaseModel):
 
 @app.get("/api/kv/{key}")
 async def kv_get(key: str, http_request: Request):
-    if key not in ("projects",):
+    if key not in ("projects", "tasks"):
         raise HTTPException(status_code=404, detail="Not found.")
     uid, _ = await auth_user(http_request)
     return await db(store().get_kv, uid, key)
@@ -1448,7 +1449,7 @@ async def kv_get(key: str, http_request: Request):
 
 @app.put("/api/kv/{key}")
 async def kv_put(key: str, req: KvPut, http_request: Request):
-    if key not in ("projects",):
+    if key not in ("projects", "tasks"):
         raise HTTPException(status_code=404, detail="Not found.")
     uid, _ = await auth_user(http_request)
     await db(store().put_kv, uid, key, req.data, req.updated)
@@ -1481,6 +1482,145 @@ def chat_budget_ok():
         except OSError:
             pass
         return True
+
+
+# ---------------------------------------------------------------------------
+# Email: verification and password reset (sent with Resend, when RESEND_API_KEY is set)
+# ---------------------------------------------------------------------------
+RESEND_API_KEY = os.getenv("RESEND_API_KEY", "").strip()
+MAIL_FROM = os.getenv("MAIL_FROM", "Ophis <onboarding@resend.dev>").strip()
+SITE_URL = os.getenv("SITE_URL", "https://ophis-ai-8b4395.gerdoo.app").rstrip("/")
+
+
+async def send_mail(to, subject, html):
+    """Sends one email. Returns True if it was accepted. Without a key nothing is sent."""
+    if not RESEND_API_KEY:
+        return False
+    import httpx
+    try:
+        async with httpx.AsyncClient(timeout=15) as c:
+            r = await c.post("https://api.resend.com/emails",
+                             headers={"Authorization": "Bearer " + RESEND_API_KEY},
+                             json={"from": MAIL_FROM, "to": [to], "subject": subject, "html": html})
+        return r.status_code < 300
+    except Exception:
+        return False
+
+
+async def send_verification(uid, email):
+    token = await db(store().make_link_token, uid, "verify", 60 * 24)
+    link = SITE_URL + "/verify?token=" + token
+    await send_mail(email, "Confirm your Ophis email",
+                    "<p>Welcome to Ophis.</p><p><a href='" + link + "'>Confirm my email</a> (valid for 24 hours).</p>")
+
+
+class ForgotIn(BaseModel):
+    email: str = Field(max_length=254)
+
+
+class ResetIn(BaseModel):
+    token: str = Field(max_length=200)
+    new: str = Field(max_length=200)
+
+
+@app.post("/api/account/forgot")
+async def forgot_password(req: ForgotIn, http_request: Request):
+    """Always answers the same way, so it does not reveal which emails have accounts."""
+    ip = client_ip(http_request)
+    if not user_quota_ok("forgot:" + ip):
+        return JSONResponse(status_code=429, content={"detail": "Too many requests. Try again tomorrow."})
+    found = await db(store().user_by_email, req.email)
+    if found:
+        token = await db(store().make_link_token, found[0], "reset", 30)
+        link = SITE_URL + "/reset?token=" + token
+        await send_mail(found[1], "Reset your Ophis password",
+                        "<p><a href='" + link + "'>Choose a new password</a> (valid for 30 minutes). If you did not ask for this, ignore this email.</p>")
+    return {"ok": True, "detail": "If this email has an account, a link has been sent."}
+
+
+@app.get("/verify", include_in_schema=False)
+async def verify_email(token: str = ""):
+    uid = await db(store().use_link_token, token, "verify")
+    if uid is None:
+        return Response(content="<!doctype html><meta charset=utf-8><body style='font:16px system-ui;padding:30px'>This link is not valid or has expired.</body>", media_type="text/html; charset=utf-8", status_code=400)
+    await db(store().mark_verified, uid)
+    return Response(content="<!doctype html><meta charset=utf-8><body style='font:16px system-ui;padding:30px'>Your email is confirmed. You can close this page and return to Ophis.</body>", media_type="text/html; charset=utf-8")
+
+
+@app.get("/reset", include_in_schema=False)
+async def reset_page(token: str = ""):
+    import json as _j
+    safe = token if re.fullmatch(r"[A-Za-z0-9_\-]{10,100}", token or "") else ""
+    page = ("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Reset password</title>"
+            "<body style='font:16px system-ui;max-width:420px;margin:40px auto;padding:0 18px'><h2>Choose a new password</h2>"
+            "<input id=p type=password placeholder='New password (8+ characters)' style='width:100%;padding:12px;font:inherit;box-sizing:border-box'>"
+            "<button id=b style='margin-top:12px;width:100%;padding:12px;font:inherit'>Save password</button><p id=m></p>"
+            "<script>const t=" + _j.dumps(safe) + ";"
+            "document.getElementById('b').onclick=async()=>{const r=await fetch('/api/account/reset',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:t,new:document.getElementById('p').value})});"
+            "const j=await r.json().catch(()=>({}));document.getElementById('m').textContent=r.ok?'Password saved. You can now log in again in Ophis.':(j.detail||'This link is not valid.')};</script></body>")
+    return Response(content=page, media_type="text/html; charset=utf-8")
+
+
+@app.post("/api/account/reset")
+async def reset_password(req: ResetIn):
+    uid = await db(store().use_link_token, req.token, "reset")
+    if uid is None:
+        raise HTTPException(status_code=400, detail="This link is not valid or has expired.")
+    await db(store().set_password, uid, req.new)
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# Sign in with Google (standard OAuth, account chooser every time)
+# ---------------------------------------------------------------------------
+GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "").strip()
+_google_states = {}  # state -> time (a short-lived, single-use value)
+
+
+@app.get("/api/auth/google/start", include_in_schema=False)
+async def google_start():
+    if not GOOGLE_CLIENT_ID:
+        return Response(content="Google sign-in is not set up yet.", status_code=503, media_type="text/plain")
+    state = secrets.token_urlsafe(24)
+    now = time.time()
+    for k in [k for k, t in _google_states.items() if now - t > 600]:
+        del _google_states[k]
+    _google_states[state] = now
+    from urllib.parse import urlencode
+    url = "https://accounts.google.com/o/oauth2/v2/auth?" + urlencode({
+        "client_id": GOOGLE_CLIENT_ID,
+        "redirect_uri": SITE_URL + "/api/auth/google/callback",
+        "response_type": "code",
+        "scope": "openid email profile",
+        "state": state,
+        "prompt": "select_account",  # always show the account chooser
+    })
+    return Response(status_code=302, headers={"Location": url})
+
+
+@app.get("/api/auth/google/callback", include_in_schema=False)
+async def google_callback(code: str = "", state: str = "", error: str = ""):
+    import httpx
+    from urllib.parse import urlencode
+    if error or not code or state not in _google_states:
+        return Response(content="Google sign-in was cancelled or expired. Please try again.", status_code=400, media_type="text/plain")
+    _google_states.pop(state, None)
+    async with httpx.AsyncClient(timeout=15) as c:
+        t = await c.post("https://oauth2.googleapis.com/token", data={
+            "code": code, "client_id": GOOGLE_CLIENT_ID, "client_secret": GOOGLE_CLIENT_SECRET,
+            "redirect_uri": SITE_URL + "/api/auth/google/callback", "grant_type": "authorization_code"})
+        if t.status_code != 200:
+            return Response(content="Google did not accept the sign-in. Please try again.", status_code=400, media_type="text/plain")
+        id_token = (t.json() or {}).get("id_token", "")
+        info = await c.get("https://oauth2.googleapis.com/tokeninfo", params={"id_token": id_token})
+    data = info.json() if info.status_code == 200 else {}
+    if data.get("aud") != GOOGLE_CLIENT_ID or str(data.get("email_verified")).lower() != "true" or not data.get("email"):
+        return Response(content="This Google account could not be used. Please try another one.", status_code=400, media_type="text/plain")
+    uid = await db(store().uid_for_email_login, data["email"])
+    await db(store().mark_verified, uid)
+    token = await db(store().new_session, uid)
+    return Response(status_code=302, headers={"Location": SITE_URL + "/?gtoken=" + token})
 
 
 @app.get("/api/account/me")
