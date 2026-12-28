@@ -52,6 +52,8 @@ async def lifespan(_app):
     await stop_pool()
 
 
+DATA_DIR = os.getenv("DATA_DIR", "/data")
+
 app = FastAPI(title="Ophis Backend", version="0.1.0", lifespan=lifespan)
 
 app.add_middleware(
@@ -1247,7 +1249,6 @@ async def image_result(job_id: str):
 # ---------------------------------------------------------------------------
 # Accounts and saved chats (stored on the server disk, see ophis_accounts.py)
 # ---------------------------------------------------------------------------
-DATA_DIR = os.getenv("DATA_DIR", "/data")
 REG_PER_HOUR = int(os.getenv("REGISTER_PER_HOUR", "5"))  # new accounts per visitor
 _store = None
 _STORE_STATUS = {"invalid": 400, "exists": 409, "quota": 413, "disk_full": 507}
