@@ -2154,7 +2154,7 @@ class Ophis:
             text = session["summary"] + " " + " ".join(topics)
             items.append(("session", f"Session {session['id']}: {session['summary']}" +
                           (f" (topics: {', '.join(topics)})" if topics else ""), text,
-                          self._memory_terms(text), set(self._memory_terms(" ".join(topics)))))
+                          self._memory_terms(text), set(self._memory_terms(" ".join(topics))), 1))
         # Recent turns are useful even before the user explicitly summarizes a session.
         for index, turn in enumerate(self.state.session_turns[-20:], 1):
             text = str(turn.get("user", "")) + " " + str(turn.get("assistant", ""))
