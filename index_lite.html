@@ -1238,6 +1238,23 @@ function reminderCard(d){
   x.onclick=()=>c.remove();c.append(ic,tx,x);document.body.append(c);setTimeout(()=>{if(c.isConnected)c.remove()},60000);
 }
 let REMINDERS=[];
+let liveAbort=null,liveTimer=null;
+async function startLive(){
+  if(!window.accLoggedIn||!window.accLoggedIn()||liveAbort)return;
+  liveAbort=new AbortController();
+  try{
+    const h=Object.assign({},window.accAuthHeader?window.accAuthHeader():{});
+    const r=await fetch('/api/events',{headers:h,signal:liveAbort.signal,cache:'no-store'});
+    if(!r.ok||!r.body)throw new Error('no live channel');
+    const rd=r.body.getReader(),dec=new TextDecoder();let buf='';
+    for(;;){const {done,value}=await rd.read();if(done)break;buf+=dec.decode(value,{stream:true});let i;
+      while((i=buf.indexOf('\n\n'))>=0){const block=buf.slice(0,i);buf=buf.slice(i+2);if(block.indexOf('data: changed')>=0)scheduleLiveSync()}}
+  }catch(e){}
+  liveAbort=null;
+}
+function scheduleLiveSync(){clearTimeout(liveTimer);liveTimer=setTimeout(()=>{if(window.accSync)window.accSync()},200)}
+setInterval(()=>{if(window.accLoggedIn&&window.accLoggedIn()&&!liveAbort&&document.visibilityState==='visible')startLive()},3000);
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')startLive()});
 let refreshRem=null;
 refreshRem=()=>refreshReminders();
 async function refreshReminders(){
@@ -1735,6 +1752,7 @@ if('serviceWorker' in navigator){navigator.serviceWorker.register('/sw.js').catc
   };
   window.accForm=formDialog;window.accNote=note;window.accApi=api;
   window.accAuthHeader=()=>(ACC.token&&ACC.token!=='cookie'?{Authorization:'Bearer '+ACC.token}:{});
+  window.accSync=async()=>{if(!ACC.token||busy)return;await pull();await push();await pullState();await window.accPullProjects();await window.accPullKv('tasks','ophis_tasks')};
   window.accSaveKv=async(k,v)=>{if(!ACC.token)return;const u=Date.now()/1000;try{localStorage.setItem('ophis_'+k+'_upd',String(u))}catch(e){}await api('PUT','/api/kv/'+k,{data:JSON.stringify(v),updated:u})};
   window.accPullKv=async(k,lsKey)=>{if(!ACC.token)return;const r=await api('GET','/api/kv/'+k);if(!r.ok||!r.j.updated)return;let local=0;try{local=Number(localStorage.getItem('ophis_'+k+'_upd')||0)}catch(e){}if(r.j.updated>local+0.5){try{localStorage.setItem(lsKey,r.j.data||'[]');localStorage.setItem('ophis_'+k+'_upd',String(r.j.updated))}catch(e){}}};
   // projects follow the account: the newest copy wins on every device

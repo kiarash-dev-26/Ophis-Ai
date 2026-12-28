@@ -1439,6 +1439,7 @@ async def profile_get(http_request: Request):
 async def profile_put(req: ProfilePut, http_request: Request):
     uid, _ = await auth_user(http_request)
     await db(store().put_profile, uid, req.text)
+    notify_user(uid)
     return {"ok": True}
 
 
@@ -1540,6 +1541,7 @@ async def reminder_add(req: ReminderNew, http_request: Request):
     uid, _ = await auth_user(http_request)
     due = req.due if req.due else time.time() + max(1, req.minutes) * 60
     await db(store().add_reminder, uid, req.text, due, req.repeat or "")
+    notify_user(uid)
     return {"ok": True}
 
 
@@ -1558,7 +1560,9 @@ async def reminder_due(http_request: Request):
 @app.delete("/api/reminders/{rid}")
 async def reminder_delete(rid: int, http_request: Request):
     uid, _ = await auth_user(http_request)
-    return {"deleted": await db(store().delete_reminder, uid, rid)}
+    _rd = await db(store().delete_reminder, uid, rid)
+    notify_user(uid)
+    return {"deleted": _rd}
 
 
 @app.get("/api/memory")
@@ -1621,6 +1625,7 @@ async def kv_put(key: str, req: KvPut, http_request: Request):
         raise HTTPException(status_code=404, detail="Not found.")
     uid, _ = await auth_user(http_request)
     await db(store().put_kv, uid, key, req.data, req.updated)
+    notify_user(uid)
     return {"ok": True}
 
 
@@ -1953,13 +1958,13 @@ def ics_events(raw, now_ts, days=7):
 
 
 async def calendar_text_for(uid):
-    """Upcoming events for the model, cached for 10 minutes."""
+    """Upcoming events for the model, refreshed at most once a minute."""
     row = await db(store().get_kv, uid, "calendar")
     url = (row.get("data") or "").strip()
     if not url:
         return ""
     cached = _cal_cache.get(uid)
-    if cached and time.time() - cached[0] < 600 and cached[2] == url:
+    if cached and time.time() - cached[0] < 60 and cached[2] == url:
         return cached[1]
     import httpx
     try:
@@ -1991,6 +1996,7 @@ async def calendar_set(req: CalendarIn, http_request: Request):
     if u and not u.startswith("https://"):
         raise HTTPException(status_code=400, detail="Paste the secret iCal address (it starts with https://).")
     await db(store().put_kv, uid, "calendar", u)
+    notify_user(uid)
     _cal_cache.pop(uid, None)
     return {"ok": True}
 
@@ -2011,6 +2017,48 @@ async def calendar_for_request(http_request):
         return (await calendar_text_for(user[0])) if user else ""
     except Exception:
         return ""
+
+
+_listeners = {}  # account id -> set of waiting channels (one per open device)
+
+
+def notify_user(uid):
+    """Tells every open device of this account that something changed."""
+    for q in list(_listeners.get(uid, ())):
+        try:
+            q.put_nowait(1)
+        except asyncio.QueueFull:
+            pass
+
+
+@app.get("/api/events")
+async def events_stream(http_request: Request):
+    """A live channel: the server sends 'changed' the moment another device saves something."""
+    uid, _ = await auth_user(http_request)
+    bucket = _listeners.setdefault(uid, set())
+    if len(bucket) >= 6:
+        raise HTTPException(status_code=429, detail="Too many open devices.")
+    q = asyncio.Queue(maxsize=8)
+    bucket.add(q)
+
+    async def gen():
+        try:
+            yield b"retry: 3000\n\n"
+            while True:
+                try:
+                    await asyncio.wait_for(q.get(), timeout=25)
+                    while not q.empty():
+                        q.get_nowait()
+                    yield b"data: changed\n\n"
+                except asyncio.TimeoutError:
+                    yield b": keep-alive\n\n"
+        finally:
+            bucket.discard(q)
+            if not bucket:
+                _listeners.pop(uid, None)
+
+    return StreamingResponse(gen(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 @app.get("/api/account/me")
@@ -2038,6 +2086,7 @@ async def chats_get(chat_id: str, http_request: Request):
 async def chats_put(chat_id: str, req: ChatPut, http_request: Request):
     uid, _ = await auth_user(http_request)
     await db(store().put_chat, uid, chat_id, req.title, req.data, req.updated)
+    notify_user(uid)
     asyncio.create_task(index_chat(uid, chat_id, req.title, req.data))
     return {"ok": True}
 
@@ -2045,13 +2094,17 @@ async def chats_put(chat_id: str, req: ChatPut, http_request: Request):
 @app.delete("/api/chats/{chat_id}")
 async def chats_delete(chat_id: str, http_request: Request):
     uid, _ = await auth_user(http_request)
-    return {"deleted": await db(store().delete_chat, uid, chat_id)}
+    _deleted = await db(store().delete_chat, uid, chat_id)
+    notify_user(uid)
+    return {"deleted": _deleted}
 
 
 @app.post("/api/chats-import")
 async def chats_import(req: ChatImport, http_request: Request):
     uid, _ = await auth_user(http_request)
-    return {"imported": await db(store().import_chats, uid, req.chats)}
+    _n = await db(store().import_chats, uid, req.chats)
+    notify_user(uid)
+    return {"imported": _n}
 
 
 @app.get("/api/state/meta")
@@ -2072,6 +2125,7 @@ async def state_get(http_request: Request):
 async def state_put(req: StatePut, http_request: Request):
     uid, _ = await auth_user(http_request)
     await db(store().put_state, uid, req.data)
+    notify_user(uid)
     return {"ok": True}
 
 
