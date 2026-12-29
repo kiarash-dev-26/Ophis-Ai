@@ -593,7 +593,7 @@ function chatMenu(anchor,c,item){
       document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),2000)}),
     row('Share',()=>{if(window.accShareChat)window.accShareChat(c)}),
     row('Move to project',()=>chooseProjectDialog(c)),
-    row('Delete',()=>ask('Delete this chat?',()=>{S.chats=S.chats.filter(k=>k.id!==c.id);if(S.cur===c.id)S.cur=S.chats[0]?.id||null;save();draw()}),true));
+    row('Delete',()=>ask('Delete this chat?',()=>{const gone=c.id;S.chats=S.chats.filter(k=>k.id!==gone);if(S.cur===gone)S.cur=S.chats[0]?.id||null;save();draw();if(window.accDeleteChat)window.accDeleteChat(gone)}),true));
   m.dataset.id=c.id;document.body.append(veil,m);
   const r=anchor.getBoundingClientRect();
   m.style.top=Math.min(r.bottom+4,innerHeight-m.offsetHeight-8)+'px';
@@ -1752,6 +1752,12 @@ if('serviceWorker' in navigator){navigator.serviceWorker.register('/sw.js').catc
   };
   window.accForm=formDialog;window.accNote=note;window.accApi=api;
   window.accAuthHeader=()=>(ACC.token&&ACC.token!=='cookie'?{Authorization:'Bearer '+ACC.token}:{});
+  window.accDeleteChat=async(id)=>{
+    if(!ACC.token)return;
+    const r=await api('DELETE','/api/chats/'+encodeURIComponent(id));
+    if(r.ok||r.status===404){delete SYNCED[id];delete UPD[id];saveSynced();saveUpd()}
+    else note('The chat could not be deleted on the server. Try again.');
+  };
   window.accSync=async()=>{if(!ACC.token||busy)return;await pull();await push();await pullState();await window.accPullProjects();await window.accPullKv('tasks','ophis_tasks')};
   window.accSaveKv=async(k,v)=>{if(!ACC.token)return;const u=Date.now()/1000;try{localStorage.setItem('ophis_'+k+'_upd',String(u))}catch(e){}await api('PUT','/api/kv/'+k,{data:JSON.stringify(v),updated:u})};
   window.accPullKv=async(k,lsKey)=>{if(!ACC.token)return;const r=await api('GET','/api/kv/'+k);if(!r.ok||!r.j.updated)return;let local=0;try{local=Number(localStorage.getItem('ophis_'+k+'_upd')||0)}catch(e){}if(r.j.updated>local+0.5){try{localStorage.setItem(lsKey,r.j.data||'[]');localStorage.setItem('ophis_'+k+'_upd',String(r.j.updated))}catch(e){}}};
