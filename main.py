@@ -1056,7 +1056,7 @@ async def tts(req: TtsRequest, http_request: Request):
 
 
 @app.post("/api/stt")
-async def stt(http_request: Request, ext: str = "wav", lang: str = ""):
+async def stt(http_request: Request, ext: str = "wav", lang: str = "", prompt: str = ""):
     blocked = media_gate("stt", http_request)
     if blocked:
         return blocked
@@ -1069,6 +1069,8 @@ async def stt(http_request: Request, ext: str = "wav", lang: str = ""):
         raise HTTPException(status_code=400, detail="Audio is too short.")
     ext = ext if ext in ("wav", "webm", "ogg", "mp4") else "wav"
     form = {"model": STT_MODEL, "response_format": "json"}
+    if prompt.strip():  # a short hint about the language helps the recognition keep the words right
+        form["prompt"] = prompt.strip()[:200]
     if re.fullmatch(r"[a-z]{2}", lang or ""):
         form["language"] = lang
     r = await upstream_post(
