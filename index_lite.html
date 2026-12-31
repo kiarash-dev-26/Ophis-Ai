@@ -2370,8 +2370,22 @@ async function toWav16k(blob){
 }
 function WhisperSR(){
   const s=this;s.lang='en-US';s.onresult=s.onerror=s.onend=null;
-  let mr=null,stream=null,ctx=null,timer=null,chunks=[],aborted=false,manual=false,ended=false,heard=false,t0=0,lastVoice=0;
-  const cleanup=()=>{clearInterval(timer);try{stream&&stream.getTracks().forEach(t=>t.stop())}catch(e){}try{ctx&&ctx.close()}catch(e){}};
+  let mr=null,stream=null,ctx=null,timer=null,pTimer=null,pBusy=false,chunks=[],aborted=false,manual=false,ended=false,heard=false,t0=0,lastVoice=0;
+  const sendPartial=async()=>{
+    if(pBusy||aborted||ended||!chunks.length)return;
+    const blob=new Blob(chunks,{type:(mr&&mr.mimeType)||'audio/webm'});
+    if(blob.size<4000)return;
+    pBusy=true;
+    try{
+      const lg=(localStorage.getItem('ophis_stt_lang')||(localStorage.getItem('ophis_lang')==='ja'?'ja':''));
+      const ext=/mp4/.test(blob.type)?'mp4':/ogg/.test(blob.type)?'ogg':'webm';
+      const r=await fetch('/api/stt?ext='+ext+'&lang='+encodeURIComponent(lg)+'&prompt='+encodeURIComponent(lg==='ja'?'これは日本語の会話です。':''),{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:blob});
+      if(r.ok){const j=await r.json();const t=String(j.text||'').trim();
+        if(t&&!aborted&&!ended&&s.onresult)s.onresult({resultIndex:0,results:[Object.assign([{transcript:t}],{isFinal:false})]});}
+    }catch(e){}
+    pBusy=false;
+  };
+  const cleanup=()=>{clearInterval(timer);clearInterval(pTimer);try{stream&&stream.getTracks().forEach(t=>t.stop())}catch(e){}try{ctx&&ctx.close()}catch(e){}};
   const end=()=>{if(ended)return;ended=true;cleanup();s.onend&&s.onend()};
   const err=e=>{s.onerror&&s.onerror({error:e})};
   s.start=async()=>{
@@ -2409,7 +2423,7 @@ function WhisperSR(){
         }catch(e){console.warn('Whisper failed, using browser recognition',e);voiceToast('Whisper failed ('+sttGet('model',STT_DEF.model)+')\n'+(e&&e.message||e)+'\nUsing browser recognition instead.');WSTT.bad=true;err('network')}
         end();
       };
-      mr.start();startLivePreview();
+      mr.start();pTimer=setInterval(sendPartial,2500);
       t0=Date.now();
       ctx=new (window.AudioContext||window.webkitAudioContext)();
       const an=ctx.createAnalyser();an.fftSize=1024;ctx.createMediaStreamSource(stream).connect(an);
@@ -2824,16 +2838,90 @@ $('vmute').onclick=()=>{
   }
 };
 let REC=null;
+// ---- Dictation in the composer: a live bar while you speak, text lands in the box when you stop ----
+const recCss=document.createElement('style');
+recCss.textContent=".box.rec textarea#in{display:none}.box.rec #mic{display:none}"
++".recbar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex:1;min-width:0;padding:4px 2px}.recbar .rc-tools{display:flex;align-items:center;gap:10px;flex:0 0 auto}"
++".recbar .rc-x,.recbar .rc-stop,.recbar .rc-send{width:42px;height:42px;border-radius:50%;border:1px solid var(--line);background:var(--bg);color:var(--ink);display:flex;align-items:center;justify-content:center;cursor:pointer;flex:0 0 42px;padding:0;margin:0}"+".recbar .rc-send{background:linear-gradient(145deg,#b9a6ff,#7f5cf0);color:#fff;border-color:transparent;box-shadow:0 6px 18px rgba(127,92,240,.35)}"
++".recbar .rc-stop{background:linear-gradient(145deg,#b9a6ff,#7f5cf0);color:#fff;border-color:transparent;box-shadow:0 6px 18px rgba(127,92,240,.35)}.recbar .rc-stop svg,.recbar .rc-send svg{width:16px;height:16px}"
++".recbar .rc-wave{display:flex;align-items:center;gap:4px;height:36px;flex:0 0 auto;padding:0 4px;filter:drop-shadow(0 0 6px rgba(127,92,240,.28))}"
++".recbar .rc-wave i{width:4px;border-radius:4px;background:linear-gradient(180deg,#c9b8ff,#7f5cf0);height:8px;transition:height .07s linear;animation:rcwave 1s ease-in-out infinite}"
++".recbar .rc-wave i:nth-child(2n){animation-delay:.15s}.recbar .rc-wave i:nth-child(3n){animation-delay:.3s}.recbar .rc-wave i:nth-child(5n){animation-delay:.45s}"
++"@keyframes rcwave{0%,100%{height:6px}50%{height:26px}}"
++".recbar .rc-live{flex:1;min-width:0;font-size:17px;line-height:1.4;color:#9a94a8;direction:auto;text-align:start;white-space:normal;max-height:4.2em;overflow:hidden;opacity:.9;transition:opacity .25s ease;animation:rcIn .35s ease}@keyframes rcIn{from{opacity:0;transform:translateY(3px)}to{opacity:.9;transform:none}}";
+document.head.appendChild(recCss);
+function recBarShow(){
+  const box=document.querySelector('.box');if(!box||box.querySelector('.recbar'))return;
+  box.classList.add('rec');
+  const bar=document.createElement('div');bar.className='recbar';
+  const x=document.createElement('button');x.type='button';x.className='rc-x';x.setAttribute('aria-label','Cancel');
+  x.innerHTML='<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>';
+  const wave=document.createElement('div');wave.className='rc-wave';for(let i=0;i<11;i++)wave.append(document.createElement('i'));
+  const live=document.createElement('div');live.className='rc-live';live.id='rclive';live.textContent='';
+  const stop=document.createElement('button');stop.type='button';stop.className='rc-stop';stop.setAttribute('aria-label','Done');
+  stop.innerHTML='<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="3"/></svg>';
+  const send=document.createElement('button');send.type='button';send.className='rc-send';send.setAttribute('aria-label','Send');
+  send.innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>';
+  const tools=document.createElement('div');tools.className='rc-tools';tools.append(stop,send);
+  bar.append(x,wave,live,tools);
+  box.insertBefore(bar,box.firstChild);
+  return [...wave.children];
+  x.onclick=()=>{if(REC){try{REC.stop()}catch(e){}}else recBarHide()};
+  stop.onclick=()=>{if(REC){try{REC.stop()}catch(e){}}else recBarHide()};
+  send.onclick=()=>{if(REC){window.REC_SEND_AFTER=true;try{REC.stop()}catch(e){}}else{recBarHide();$('send').click()}};
+}
+let rcStream=null,rcCtx=null,rcRaf=0;
+const RC_SHAPE=[.35,.55,.75,.9,1,1,1,.9,.75,.55,.35];
+async function rcStartMeter(bars){
+  try{
+    rcStream=await navigator.mediaDevices.getUserMedia({audio:true});
+    const AC=window.AudioContext||window.webkitAudioContext;
+    rcCtx=new AC();const an=rcCtx.createAnalyser();an.fftSize=256;an.smoothingTimeConstant=.72;
+    rcCtx.createMediaStreamSource(rcStream).connect(an);
+    const data=new Uint8Array(an.frequencyBinCount);
+    bars.forEach(b=>b.style.animation='none');
+    const tick=()=>{
+      an.getByteFrequencyData(data);
+      bars.forEach((b,i)=>{
+        const bin=2+Math.round(i*(data.length-4)/(bars.length));
+        const v=(data[bin]||0)/255;
+        const lvl=Math.min(1,Math.pow(v,.8)*1.25);
+        b.style.height=(6+lvl*RC_SHAPE[i]*30)+'px';
+      });
+      rcRaf=requestAnimationFrame(tick);
+    };
+    tick();
+  }catch(e){/* no microphone meter: the gentle animation stays */}
+}
+function rcStopMeter(){
+  cancelAnimationFrame(rcRaf);rcRaf=0;
+  if(rcStream){rcStream.getTracks().forEach(t=>{try{t.stop()}catch(e){}});rcStream=null}
+  if(rcCtx){try{rcCtx.close()}catch(e){}rcCtx=null}
+}
+function recBarHide(){
+  const box=document.querySelector('.box');if(!box)return;
+  box.classList.remove('rec');const b=box.querySelector('.recbar');if(b)b.remove();
+}
 $('mic').onclick=()=>{
   const SR=pickSR();
   if(!SR){alert('Speech recognition is not available in this browser. Try Chrome.');return}
-  if(REC){REC.stop();return}
+  if(REC){try{REC.stop()}catch(e){}return}
   const r=new SR();r.lang=voiceLangIn();r.interimResults=true;r.continuous=false;
   const base=$('in').value?$('in').value.trim()+' ':'';
-  r.onresult=e=>{let t='';for(const x of e.results)t+=x[0].transcript;$('in').value=base+t;fit()};
+  let heard='';
+  r.onresult=e=>{let t='';for(const x of e.results)t+=x[0].transcript;heard=t;
+    const lv=document.getElementById('rclive');if(lv)lv.textContent=t;
+    $('in').value=base+t;fit()};
   r.onerror=e=>{if(e.error==='not-allowed'||e.error==='service-not-allowed')alert('Allow microphone access for this page in Chrome.')};
-  r.onend=()=>{REC=null;$('mic').classList.remove('on');fit()};
-  REC=r;$('mic').classList.add('on');try{r.start()}catch(e){REC=null;$('mic').classList.remove('on')}
+  r.onend=()=>{
+    const cancelled=!!r._cancel;REC=null;$('mic').classList.remove('on');rcStopMeter();
+    if(cancelled){$('in').value=base.trim();}
+    else{$('in').value=base+heard.trim();}
+    recBarHide();fit();
+    if(window.REC_SEND_AFTER){window.REC_SEND_AFTER=false;if(!cancelled&&$('in').value.trim())setTimeout(()=>$('send').click(),60)}
+  };
+  REC=r;$('mic').classList.add('on');const bars=recBarShow();rcStartMeter(bars);
+  try{r.start()}catch(e){REC=null;$('mic').classList.remove('on');recBarHide()}
 };
 ready();
 function vAuto(w){
