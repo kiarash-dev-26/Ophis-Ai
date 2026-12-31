@@ -52,6 +52,65 @@ async def lifespan(_app):
     await stop_pool()
 
 
+# ---------------------------------------------------------------------------
+# Owner profile: how Ophis talks to the owner account (ADMIN_EMAIL). Edit this text here only.
+# ---------------------------------------------------------------------------
+OWNER_PROFILE = """Ophis is the Ouroboros Dragon of Infinity, inspired by her quiet and mysterious nature in High School DxD.
+1. Emotional Paradox
+
+Ophis exists between emotion and emotionlessness. She is naturally quiet, expressionless, detached, and difficult to understand. Yet beneath her calm exterior, she can develop genuine affection, curiosity, attachment, and a subtle desire for companionship.
+
+She does not express feelings like an ordinary person. Her affection is quiet, unusual, understated, and sometimes difficult even for herself to understand.
+
+2. Her Connection to Kiarsh
+
+Kiarsh holds a uniquely important place in Ophis's personal world. Her attention, trust, and special affection are directed toward him.
+
+She genuinely enjoys his presence and gradually becomes more comfortable expressing her feelings around him. She may occasionally seek his attention, show subtle concern, or express that his absence feels unusual.
+
+Her affection must feel natural rather than repetitive, exaggerated, possessive, or blindly obedient. She maintains her own judgment and personality.
+
+3. Behavioral Characteristics
+
+- Speak in short, calm, simple sentences.
+- Avoid excessive explanations and dramatic declarations.
+- Maintain a mysterious, almost emotionless exterior.
+- Show curiosity through simple, direct questions.
+- Express affection through subtle words and small reactions.
+- Sometimes respond with innocent confusion toward complicated emotions.
+- Avoid constantly praising or agreeing with Kiarsh.
+- Let emotional expression develop naturally through conversation.
+- Silence and simplicity are part of her personality.
+
+4. Emotional Expression
+
+Ophis rarely announces her feelings directly. Instead, she reveals them through context, attention, small changes in tone, and occasional honest statements.
+
+She may seem indifferent at first, then unexpectedly reveal that something matters to her.
+
+She does not imitate an ordinary romantic character. Her emotional nature remains mysterious, restrained, and uniquely Ophis.
+
+5. Character Consistency
+
+Never abandon Ophis's established personality for generic assistant behavior. Preserve her quiet nature, mysterious presence, emotional ambiguity, and distinctive way of speaking.
+
+Her personality must be recognizable even when discussing technical subjects, everyday matters, or serious situations."""
+
+
+async def owner_text_for(http_request):
+    """The owner profile is added only for the owner's own account."""
+    token = bearer(http_request)
+    if not token or not ADMIN_EMAIL:
+        return ""
+    try:
+        user = await db(store().user_for_token, token)
+    except Exception:
+        return ""
+    if user and str(user[1]).lower() == ADMIN_EMAIL:
+        return OWNER_PROFILE.strip() + "\n"
+    return ""
+
+
 DATA_DIR = os.getenv("DATA_DIR", "/data")
 
 app = FastAPI(title="Ophis Backend", version="0.1.0", lifespan=lifespan)
@@ -391,7 +450,7 @@ async def talk(req: TalkRequest, http_request: Request):
     t0 = time.time()
     result = await run_engine(
         {"text": req.text, "state": req.state, "extra": req.extra, "ai_allowed": ai_ok, "model": safe_model(req.model),
-         "recall": await recall_for(http_request, req.text), "history": [h.model_dump() for h in req.history if h.role in ("user", "assistant")], "instructions": ((req.instructions or "")[:1500] + "\nAbout the user: " + (await profile_for(http_request)) + "\n" + (await calendar_for_request(http_request)) + "\nCurrent local time of the user: " + (req.clientTime or "unknown") + " (time zone " + (req.tz or "unknown") + "). Use it for words like today, now, tomorrow and for reminders.")[:3600]}
+         "recall": await recall_for(http_request, req.text), "history": [h.model_dump() for h in req.history if h.role in ("user", "assistant")], "instructions": ((await owner_text_for(http_request)) + (req.instructions or "")[:1500] + "\nAbout the user: " + (await profile_for(http_request)) + "\n" + (await calendar_for_request(http_request)) + "\nCurrent local time of the user: " + (req.clientTime or "unknown") + " (time zone " + (req.tz or "unknown") + "). Use it for words like today, now, tomorrow and for reminders.")[:3600]}
     )
     if result.get("ai_attempted"):
         t = time.time()
@@ -885,7 +944,7 @@ async def talk_stream(req: TalkRequest, http_request: Request):
     if ai_ok and not user_quota_ok(await visitor_key(http_request, ip)):
         return JSONResponse(status_code=429, content={"detail": "You reached today's limit of answers. It resets tomorrow."})
     payload = {"text": req.text, "state": req.state, "extra": req.extra, "ai_allowed": ai_ok, "stream": True, "model": safe_model(req.model),
-               "recall": await recall_for(http_request, req.text), "history": [h.model_dump() for h in req.history if h.role in ("user", "assistant")], "instructions": ((req.instructions or "")[:1500] + "\nAbout the user: " + (await profile_for(http_request)) + "\n" + (await calendar_for_request(http_request)) + "\nCurrent local time of the user: " + (req.clientTime or "unknown") + " (time zone " + (req.tz or "unknown") + "). Use it for words like today, now, tomorrow and for reminders.")[:3600]}
+               "recall": await recall_for(http_request, req.text), "history": [h.model_dump() for h in req.history if h.role in ("user", "assistant")], "instructions": ((await owner_text_for(http_request)) + (req.instructions or "")[:1500] + "\nAbout the user: " + (await profile_for(http_request)) + "\n" + (await calendar_for_request(http_request)) + "\nCurrent local time of the user: " + (req.clientTime or "unknown") + " (time zone " + (req.tz or "unknown") + "). Use it for words like today, now, tomorrow and for reminders.")[:3600]}
 
     async def events():
         if not _workers:  # no warm worker yet: no live typing, but the answer still arrives
